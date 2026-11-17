@@ -38,7 +38,21 @@ export function renderEditorProblems(host: HTMLElement, input: ProblemsInput): v
         const row=document.createElement('li'),target=d.node&&input.targets.get(d.node);
         if(target&&d.node){
           const button=document.createElement('button');button.type='button';button.textContent=`Select ${target.trim()}`;button.title=d.node;
-          button.onclick=()=>{if(!input.select(d.node!)){let explanation=row.querySelector('[role="status"]');if(!explanation){explanation=document.createElement('span');explanation.setAttribute('role','status');row.append(explanation);}explanation.textContent=' This target is no longer a current managed element. The Page was not changed.';}};row.append(button);
+          button.onclick=()=>{
+            if(!input.select(d.node!)){
+              let explanation=row.querySelector('[role="status"]');
+              if(!explanation){
+                explanation=document.createElement('uib-instruction');
+                explanation.setAttribute('variant','warning');
+                explanation.setAttribute('density','compact');
+                explanation.setAttribute('heading','Selection unavailable');
+                explanation.setAttribute('role','status');
+                explanation.setAttribute('aria-live','polite');
+                row.append(explanation);
+              }
+              explanation.textContent=' This target is no longer a current managed element. The Page was not changed.';
+            }
+          };row.append(button);
         }else{row.textContent=d.node?`${d.node} — No current managed target; source may be changed, malformed or unmanaged.`:'Artifact-level finding; no element target was supplied.';}
         list.append(row);
       }
