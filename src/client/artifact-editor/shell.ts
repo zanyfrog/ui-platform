@@ -16,6 +16,10 @@ export interface EditorPresentation {
   slotOrder?: EditorSlot[];
 }
 const tabLabels: Partial<Record<EditorTab, string>> = { overview: 'Overview', properties: 'Properties', source: 'Source', diagnostics: 'Saved diagnostics' };
+type TextSelectionHost = HTMLElement & { selectionStart: number | null; selectionEnd: number | null; selectionDirection: 'forward' | 'backward' | 'none' | null; setSelectionRange(start: number, end: number, direction?: 'forward' | 'backward' | 'none'): void };
+function supportsTextSelection(value: HTMLElement | undefined): value is TextSelectionHost {
+  return value instanceof HTMLInputElement || value instanceof HTMLTextAreaElement || value?.localName === 'uib-forms-textbox';
+}
 function order<T extends string>(requested: T[] | undefined, defaults: T[]): T[] {
   return [...new Set([...(requested ?? []).filter(value => defaults.includes(value)), ...defaults])];
 }
@@ -41,7 +45,7 @@ export function mountEditorShell(container: HTMLElement, context: EditorRuntimeC
     if (destroyed) return;
     const focused = document.activeElement instanceof HTMLElement && shell.contains(document.activeElement) ? document.activeElement : undefined;
     const focusKey = focused?.dataset.editorFocus;
-    const selection = focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement ? [focused.selectionStart, focused.selectionEnd] : undefined;
+    const selection = supportsTextSelection(focused) ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] as const : undefined;
     for (const cleanup of pluginCleanups) cleanup(); pluginCleanups = [];
     const snapshot = context.snapshot;
     if (workspace?.previewHost) workspace.previewHost.hidden = !snapshot || context.suspended || activeTab !== 'plugin:visual-form:preview';
@@ -147,7 +151,7 @@ export function mountEditorShell(container: HTMLElement, context: EditorRuntimeC
     if (focusKey) {
       const next = [...shell.querySelectorAll<HTMLElement>('[data-editor-focus]')].find(value => value.dataset.editorFocus === focusKey && value.closest('[data-editor-panel]')?.getAttribute('data-editor-panel') === focused?.closest('[data-editor-panel]')?.getAttribute('data-editor-panel'));
       next?.focus({ preventScroll: true });
-      if (selection && selection[0] !== null && selection[1] !== null && (next instanceof HTMLInputElement || next instanceof HTMLTextAreaElement)) next.setSelectionRange(selection[0], selection[1]);
+      if (selection && selection[0] !== null && selection[1] !== null && supportsTextSelection(next)) next.setSelectionRange(selection[0], selection[1], selection[2] ?? undefined);
     }
   }
   const unsubscribe = context.subscribe(() => { message = ''; render(); });

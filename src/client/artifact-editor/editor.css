@@ -12,6 +12,7 @@
 .artifact-editor aside { margin-block: 1rem; }
 .artifact-editor footer { font-size: .875rem; opacity: .8; }
 .editor-property { margin-block: .8rem; }
+.editor-property > uib-forms-textbox { width: 100%; max-width: 42rem; }
 .editor-property input, .editor-property textarea, .editor-property select { box-sizing: border-box; font: inherit; padding: .5rem; width: 100%; max-width: 42rem; }
 .editor-property fieldset { min-width: 0; margin-block: .75rem; border: 1px solid var(--uib-color-border, #ccc); }
 .editor-compatibility { border-left: 3px solid var(--uib-color-warning, #ab7500); padding-left: .75rem; }

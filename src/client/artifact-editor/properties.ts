@@ -17,6 +17,18 @@ export class EditorFieldRegistry {
   get(id: string) { return this.controls.get(id); }
 }
 export const editorFields = new EditorFieldRegistry();
+/** Pilot 3: presentation adapter for the Form Name inspector only. */
+const formNameControl: FieldControlFactory = ({ field, value, disabled, commit }) => {
+  if (value !== undefined && typeof value !== 'string') throw new PropertyCompatibilityError('unsupported', 'This value cannot be represented by this field. Source is preserved.');
+  const input = document.createElement('uib-forms-textbox') as HTMLElement & { value: string; disabled: boolean };
+  input.setAttribute('label', field.label); input.setAttribute('aria-label', field.label);
+  input.setAttribute('value', value ?? ''); input.disabled = disabled;
+  input.addEventListener('input', event => {
+    // The component emits its public input event; ignore the retargeted native event.
+    if (!input.disabled && event instanceof CustomEvent && typeof event.detail?.newValue === 'string') commit(input.value);
+  });
+  return input;
+};
 const textControl = (multiline = false, number = false): FieldControlFactory => ({ field, value, disabled, commit }) => {
   if (value !== undefined && typeof value !== 'string' && !(number && typeof value === 'number')) throw new PropertyCompatibilityError('unsupported', 'This value cannot be represented by this field. Source is preserved.');
   if (typeof value === 'number' && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))) throw new PropertyCompatibilityError('unsupported', 'This number cannot be represented precisely by this control. Source is preserved.');
@@ -91,7 +103,8 @@ export function renderProperties(container: HTMLElement, context: EditorRuntimeC
         }
         return;
       }
-      const factory = registry.get(field.control);
+      const pilotName = registry === editorFields && descriptor!.id === 'form-v1' && section.id === 'identity' && field.id === 'name' && field.control === 'text' && path.length === 1 && path[0] === 'name';
+      const factory = pilotName ? formNameControl : registry.get(field.control);
       if (!factory) throw new PropertyCompatibilityError('unavailable', `Field component ${field.control} is unavailable.`);
       const error = document.createElement('p'); error.setAttribute('role', 'status');
       const input = factory({ field, value, disabled: !context.canEdit || !!field.readOnly, commit: value => {
@@ -102,6 +115,7 @@ export function renderProperties(container: HTMLElement, context: EditorRuntimeC
         catch (failure) { error.textContent = failure instanceof Error ? failure.message : String(failure); }
       } });
       input.dataset.editorFocus = `${section.id}/${field.id}/${JSON.stringify(prefix)}`;
+      if (pilotName) label.hidden = true; // The shared textbox owns its visible native-input label.
       wrapper.append(input, error);
       if (field.control === 'number' && value !== undefined && typeof value !== 'number') {
         error.textContent = `Editing draft · ${file} · ${field.path.join('.')}: incomplete numeric text is preserved as written; saved validation remains authoritative.`;
