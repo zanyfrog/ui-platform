@@ -119,7 +119,7 @@ export class ReleasedContracts {
           // Stage 2 stores the bounded Dataset query in the action's literal input.
           if (!action.input || typeof action.input !== 'object' || !('literal' in action.input)) deny();
           const query = structuredClone((action.input as { literal: any }).literal);
-          exact(query, ['datasetId'], ['select', 'where', 'orderBy', 'offset', 'limit', 'mode']);
+          exact(query, ['datasetId'], ['select', 'where', 'orderBy', 'offset', 'limit', 'mode', 'requireComplete']);
           if (action.filter) { exact(input.values, ['filter']); if (!['string', 'number', 'boolean'].includes(typeof input.values.filter)) deny(); query.where = { field: action.filter.field, op: 'eq', value: input.values.filter }; }
           else exact(input.values, []);
           await lease.assertCurrent(); await check(); result = await engine.read(query as any, trusted);

@@ -7,6 +7,7 @@ import { filesUnder } from '../packages/artifacts/src/application/common.js';
 import type { RuntimeManifest } from '../packages/artifacts/src/application/build.js';
 import { digest } from '../src/server/production/boundary.js';
 import { DurableReleaseSelection } from '../src/server/production/durable-release-selection.js';
+import { ReleasedContracts, inspectPublishedComposition } from '../src/server/production/releases.js';
 
 describe('durable release reader', () => {
   it.each(['valid', 'pointer changed', 'bundle changed', 'composition changed', 'wrong release', 'invalid route file', 'wrong build', 'wrong manifest fingerprint', 'linked public directory', 'directory in place of bundle'])(
@@ -94,4 +95,31 @@ describe('durable release reader', () => {
       }
     },
   );
+});
+
+it('passes opt-in protected read completeness from a production saved Page to the engine', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'uip-complete-read-'));
+  try {
+    const composition = path.join(root, 'presentation/versions/v1/composition');
+    await mkdir(composition, { recursive: true });
+    const query = { datasetId: 'scouts', select: ['id'], requireComplete: true };
+    const metadata = { schemaVersion: 1, artifactId: 'roster-fixture', kind: 'page',
+      onLoad: [{ kind: 'service', reference: 'dataset.read', input: { literal: query } }] };
+    await writeFile(path.join(composition, 'page.visual.json'), JSON.stringify(metadata));
+    const release = await inspectPublishedComposition(composition, 'app', 'release', 'schema');
+    const contracts = new ReleasedContracts({ async read() { return release; } }, async () => true);
+    const engine = contracts.createEngine({} as never, {} as never, {} as never, {} as never);
+    const rows = [{ id: 'scout-1' }];
+    const read = vi.spyOn(engine, 'read').mockResolvedValueOnce(rows);
+    const trusted = { context: {}, actor: { type: 'user' as const, userId: 'viewer' },
+      authorityId: 'fixture', applicationId: 'app', source: { type: 'api' as const } };
+    const request = { releaseId: 'release', artifactId: 'roster-fixture', contract: 'onLoad:0', values: {} };
+    const authorize = async () => async () => {};
+    expect(await contracts.execute(engine, trusted, request, authorize)).toEqual(rows);
+    expect(read).toHaveBeenCalledExactlyOnceWith(query, trusted);
+    await expect(contracts.execute(engine, trusted, { ...request, values: { requireComplete: false } }, authorize)).rejects.toThrow();
+    expect(read).toHaveBeenCalledTimes(1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

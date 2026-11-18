@@ -30,6 +30,7 @@ globalThis.fetch = (async (url: any, init: any) => {
   assert.equal(JSON.parse(Buffer.from(payload, 'base64url').toString()).userId, user);
   if (target.endsWith('/onboarding')) return Response.json({ applicationId: 'app-id', authorityId: 'ui-platform-development', datasetId: scout ? 'scout' : 'patrol', publication: { checksum: 'checksum' }, serving: { generation: 'generation', fingerprint: 'fingerprint' }, workflowIds: [], catalog: { appId: 'app-id', datasets: [{ id: scout ? 'scout' : 'patrol' }], services: [], workflows: [] } });
   calls.push({ url: target, body: JSON.parse(init.body.toString()), token });
+  if (target.endsWith('/queries') && calls.at(-1)!.body.requireComplete === true) return Response.json([{ id: 'scout-1' }]);
   return Response.json({ success: true });
 }) as typeof fetch;
 after(() => { globalThis.fetch = originalFetch; rmSync(temp, { recursive: true, force: true }); });
@@ -49,6 +50,16 @@ test('queries, writes and record delete use exact Dataset and host assertion key
     assert.equal((await post(r,action,{datasetId:id,...extra})).status,200);
     assert.ok(calls.at(-1)!.url.includes(id === 'patrol' ? ':8001/' : ':8002/')); assert.equal(calls.at(-1)!.body.datasetId,id);
   }
+});
+test('forwards opt-in protected read completeness through the authenticated Dataset route', async () => {
+  const runtime = fresh();
+  runtime.connectManaged(connection('scout', 8002));
+  const query = { datasetId: 'scout', select: ['id'], requireComplete: true };
+  const response = await post(runtime, 'queries', query);
+  assert.equal(response.status, 200);
+  assert.deepEqual(JSON.parse(String(response.text)), [{ id: 'scout-1' }]);
+  assert.equal(calls.at(-1)!.url, 'http://127.0.0.1:8002/queries');
+  assert.deepEqual(calls.at(-1)!.body, query);
 });
 test('missing, unknown, foreign and disconnected IDs never fall back', async () => {
   const r=fresh(); r.connectManaged(connection('patrol',8001)); r.connectManaged(connection('scout',8002)); r.disconnectManaged('app-id','scout');
