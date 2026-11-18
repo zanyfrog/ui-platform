@@ -1,3 +1,4 @@
+import '@ui-base/ui/layout';
 import type { AppFoundationDependencyPayload, AppPackageCatalogPayload, AppPackageListEntry, FoundationSource, FoundationSourcePayload, FoundationSourceUpdatePlan, PackageListEntry, PackageManifestIssue, UnifiedPackageCatalogEntry, UnifiedPackageCatalogPayload } from '../shared/types';
 
 async function api<T>(url: string, init?: RequestInit): Promise<T> {
@@ -460,12 +461,13 @@ function bindIssueButtons(target: HTMLElement, issueMap: Map<string, string[]>, 
 }
 
 function showIssueDialog(title: string, issues: string[]): void {
-  const existing = document.querySelector<HTMLDialogElement>('#packageIssueDialog');
+  const existing = document.getElementById('packageIssueDialog');
   existing?.remove();
-  const dialog = document.createElement('dialog');
+  const dialog = document.createElement('uib-dialog') as HTMLElement & { showModal(): void };
   dialog.id = 'packageIssueDialog';
-  dialog.className = 'package-dialog';
-  dialog.innerHTML = `<form method="dialog" class="stack"><div class="package-heading"><strong>${esc(title)}</strong><button value="close" aria-label="Close">Close</button></div><ul>${issues.map((issue) => `<li>${esc(issue)}</li>`).join('')}</ul></form>`;
+  dialog.setAttribute('heading', title);
+  dialog.setAttribute('no-backdrop-dismiss', '');
+  dialog.innerHTML = `<ul>${issues.map((issue) => `<li>${esc(issue)}</li>`).join('')}</ul>`;
   document.body.append(dialog);
   dialog.showModal();
 }
