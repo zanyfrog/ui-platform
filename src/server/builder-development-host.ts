@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { AssignmentConcurrency, createSecuredDevelopmentHost, type SecuredDevelopmentHostConfig } from '@ui-platform/dataset-operations';
+import { AssignmentConcurrency, createSecuredDevelopmentHost, type DatasetScopeResourceAuthority, type SecuredDevelopmentHostConfig } from '@ui-platform/dataset-operations';
 import { assignmentReferenceValidator, type AssignmentReferences, type AssignmentReferenceRead } from './assignment-reference.js';
 import { AutomationStore } from './automation-store.js';
 import { AutomationRuntime, AutomationAuditLog } from './automation-runtime.js';
@@ -18,7 +18,8 @@ export interface BuilderDevelopmentHostConfig extends SecuredDevelopmentHostConf
 }
 /** Approved local host assembly. Workflow code and service implementations remain
  * host-owned; this V1 catalog supports inherited protected Dataset actions and the approved fixed reference effect. */
-export function createBuilderDevelopmentHost(config: BuilderDevelopmentHostConfig, referenceRead?: AssignmentReferenceRead) {
+export function createBuilderDevelopmentHost(config: BuilderDevelopmentHostConfig, referenceRead?: AssignmentReferenceRead,
+  datasetScopeResources?: DatasetScopeResourceAuthority) {
   config = structuredClone(config);
   if (process.env.NODE_ENV !== 'development' || config.workflows && (!config.workflows.ids.length || !config.workflows.permissionId) ||
       !config.identity.trustedUiServerKey || config.identity.allowLegacyToken !== false ||
@@ -90,6 +91,6 @@ export function createBuilderDevelopmentHost(config: BuilderDevelopmentHostConfi
     if (ref.kind === 'artifact' && ref.id === notificationServiceId && !approvedNotification(services.get(notificationServiceId))) return undefined;
     if (['page', 'form', 'workflow', 'artifact', 'security-definition'].includes(ref.kind) && ref.parentId === applicationId) return { ref, parent: app, status: 'active' };
     return undefined;
-  } });
+  } }, datasetScopeResources);
   return { ...host, close() { host.close(); registry.close(); notifications.length = 0; }, runtime, notifications };
 }

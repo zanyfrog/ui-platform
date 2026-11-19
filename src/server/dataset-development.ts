@@ -2,7 +2,7 @@ import path from 'node:path';
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile, rename, realpath } from 'node:fs/promises';
-import { bootstrapDevelopmentDataset, prepareDevelopmentDataset, inspectDevelopmentDataset, datasetSchemaCapabilities } from '@ui-platform/dataset-operations';
+import { bootstrapDevelopmentDataset, prepareDevelopmentDataset, inspectDevelopmentDataset, datasetSchemaCapabilities, type DatasetScopeResourceAuthority } from '@ui-platform/dataset-operations';
 import { appPath, readApplicationOwnerId } from './applications.js';
 import { createBuilderDevelopmentHost, type BuilderDevelopmentHostConfig } from './builder-development-host.js';
 import { withApplicationMutation } from './composition-lock.js';
@@ -43,7 +43,7 @@ export class DatasetDevelopment {
   private readonly validated = new Map<string, string>();
   constructor(private readonly options: { root: string; policyStore: string; registryFile: string; applicationsRoot: string;
     identity: V1DevelopmentIdentity; security: ArtifactEditorSecurity; registry: DevelopmentApplicationRegistry;
-    runtime: DevelopmentApplicationRuntime; workspace(key: string): ArtifactEditorWorkspace }) {}
+    runtime: DevelopmentApplicationRuntime; datasetScopeResources?: DatasetScopeResourceAuthority; workspace(key: string): ArtifactEditorWorkspace }) {}
   async close() {
     for (const entry of this.hosts.values()) {
       this.options.runtime.disconnectManaged(entry.applicationId, entry.datasetId);
@@ -200,7 +200,10 @@ export class DatasetDevelopment {
             root: path.join(directory, 'domain'), schema, registration: deployment.config.registration, restartPin: deployment.config.pin, assertAuthority: assertSource });
           deployment.config.serving = restored.serving; await atomicJson(deploymentFile, deployment);
           await assertSource();
-          const host = createBuilderDevelopmentHost(deployment.config, (appId, query, trusted) => this.options.runtime.assignmentReferenceRead(appId, query, trusted)), server = createServer(host.handler);
+          const host = createBuilderDevelopmentHost(deployment.config,
+            (appId, query, trusted) => this.options.runtime.assignmentReferenceRead(appId, query, trusted),
+            this.options.datasetScopeResources);
+          const server = createServer(host.handler);
           try {
             await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
             await assertSource();

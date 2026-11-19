@@ -2,6 +2,7 @@ import { CliPairing } from './cli-pairing.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { SecurityAuthorizationEvaluator, type AccessRequest, type ResourceAuthority } from '@ui-platform/i-am/evaluator';
+import { validateDatasetFieldReferences } from '@ui-platform/i-am/dataset-security';
 import type { SecurityResourceRef } from '@ui-platform/i-am/definitions';
 import { SecurityDefinitionStore, securityChecksum } from '@ui-platform/i-am/definitions';
 import { V1_AUTHORITY_ID, V1_FIXTURE_APPLICATION_ID, V1_FIXTURE_APPLICATION_KEY, developmentUsers, seedV1DevelopmentPolicy } from './v1-development-policy.js';
@@ -32,6 +33,7 @@ export interface V1DevelopmentIdentityOptions {
   /** Non-secret development deployment label, configured by the launcher. */
   deploymentId?: string;
   applicationRegistry?: DevelopmentApplicationRegistry;
+  datasetScopeResources?: ResourceAuthority;
 }
 
 /** Development authentication only. Every request re-reads I-AM User and policy state. */
@@ -78,9 +80,14 @@ export class V1DevelopmentIdentity {
     const attested = new WeakSet<AccessRequest>();
     const root: SecurityResourceRef = { authorityId: V1_AUTHORITY_ID, applicationId: null, kind: 'system', id: 'platform' };
     const resources: ResourceAuthority = {
-      revision: async () => `sha256:${createHash('sha256').update(JSON.stringify([this.store.revision(), options.applicationRegistry?.revision() ?? 'fixture'])).digest('hex')}`,
+      revision: async () => {
+        const stamps = [this.store.revision(), options.applicationRegistry?.revision() ?? 'fixture'];
+        if (options.datasetScopeResources) stamps.push(await options.datasetScopeResources.revision());
+        return `sha256:${createHash('sha256').update(JSON.stringify(stamps)).digest('hex')}`;
+      },
       resolve: async ref => {
         if (ref.authorityId !== V1_AUTHORITY_ID) return undefined;
+        if (ref.kind === 'dataset' || ref.kind === 'field') return options.datasetScopeResources?.resolve(ref);
         if (ref.kind === 'system' && ref.applicationId === null && ref.id === root.id) return { ref: root, status: 'active' };
         if (ref.kind === 'application' && ref.applicationId === ref.id && (ref.id === V1_FIXTURE_APPLICATION_ID || !!options.applicationRegistry?.provisioning.resolve(ref.id)))
           return { ref, parent: root, status: 'active' };
@@ -119,7 +126,11 @@ export class V1DevelopmentIdentity {
       };
       this.administration = new SecurityAdministrationService(new SecurityDefinitionService(this.store), this.evaluator, identity,
         { async verify() { throw new Error('RECOVERY_LOCAL_SETUP_REQUIRED'); } }, developmentSecurityScopes,
-        { ...developmentSecurityConfiguration, applicationProvisioning: options.applicationRegistry.provisioning });
+        { ...developmentSecurityConfiguration, applicationProvisioning: options.applicationRegistry.provisioning,
+          ...(options.datasetScopeResources ? {
+            resourceReferences: { validate: documents => validateDatasetFieldReferences(documents, resources, V1_AUTHORITY_ID) },
+          } : {}),
+        });
       this.withAdministration = async (req, action) => {
         const userId = this.currentUser(req), session = this.session(req);
         if (!userId || !session) throw new Error('ADMIN_IDENTITY_INVALID');

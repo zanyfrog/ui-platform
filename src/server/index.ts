@@ -51,14 +51,18 @@ import { FormSubmissionTesting } from './form-submission-testing.js';
 import { PlatformSettingsAuthority } from './platform-settings.js';
 import { platformSettingsHandler } from './platform-settings-http.js';
 import { developmentSecurityConfiguration } from './v1-security-administration.js';
+import { developmentDatasetResourceAuthority } from './development-dataset-resource-authority.js';
 const port = Number(process.env.UI_PLATFORM_API_PORT ?? 4090);
 const builderWp0Enabled = process.env.UI_PLATFORM_BUILDER_WP0 === '1';
 const v1Enabled = process.env.UI_PLATFORM_V1_DEVELOPMENT_IDENTITY === '1';
 if (builderWp0Enabled && (!v1Enabled || process.env.NODE_ENV !== 'development' || !import.meta.url.endsWith('.ts'))) throw new Error('BUILDER_WP0_DEVELOPMENT_ONLY');
 const developmentApplications = builderWp0Enabled ? new DevelopmentApplicationRegistry(path.join(runtimeDir, 'development-applications.sqlite'), appsDir) : undefined;
+const datasetsRoot = path.join(runtimeDir, 'builder-datasets');
+const datasetScopeResources = developmentApplications && developmentDatasetResourceAuthority(datasetsRoot, developmentApplications);
 const v1PolicyStorePath = path.resolve(process.env.UI_PLATFORM_V1_POLICY_STORE ?? path.join(runtimeDir, 'iam-v1-development.sqlite'));
 const v1Identity = v1Enabled ? new V1DevelopmentIdentity({ enabled: true, environment: process.env.NODE_ENV ?? '',
   developmentRuntime: import.meta.url.endsWith('.ts'), policyStorePath: v1PolicyStorePath, applicationRegistry: developmentApplications,
+  datasetScopeResources,
   deploymentId: process.env.UI_PLATFORM_DEVELOPMENT_DEPLOYMENT_ID,
   origins: [port, Number(process.env.UI_PLATFORM_UI_PORT ?? 5174)].flatMap(value => [`http://localhost:${value}`, `http://127.0.0.1:${value}`]) }) : null;
 const developmentRuntime = developmentApplications && v1Identity ? new DevelopmentApplicationRuntime(process.env.UI_PLATFORM_BUILDER_HOSTS_FILE,
@@ -110,7 +114,7 @@ const platformSettings = platformSettingsHandler(new PlatformSettingsAuthority(r
 });
 const builderWorkspace = v1Identity ? createBuilderWorkspaceHandler(v1Identity, editorSecurity) : undefined;
 const datasetDevelopment = developmentApplications && developmentRuntime && v1Identity ? new DatasetDevelopment({
-  root: path.join(runtimeDir, 'builder-datasets'), policyStore: v1PolicyStorePath,
+  root: datasetsRoot, policyStore: v1PolicyStorePath, datasetScopeResources,
   registryFile: path.join(runtimeDir, 'development-applications.sqlite'), applicationsRoot: appsDir,
   identity: v1Identity, security: editorSecurity, registry: developmentApplications, runtime: developmentRuntime,
   workspace: key => editorWorkspace(appPath(key)),

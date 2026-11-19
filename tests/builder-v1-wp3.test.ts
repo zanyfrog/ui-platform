@@ -1,12 +1,14 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { createServer, type Server } from 'node:http';
+import { createServer, Server, type IncomingMessage, type RequestListener, type ServerResponse } from 'node:http';
+import { Readable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { V1DevelopmentIdentity } from '../src/server/v1-development-identity.js';
+import { ensureV1DevelopmentApplication } from '../src/server/v1-development-app.js';
 import { V1_AUTHORITY_ID, V1_FIXTURE_APPLICATION_ID, developmentUsers } from '../src/server/v1-development-policy.js';
 import { developmentSecurityConfiguration, developmentSecurityScopes } from '../src/server/v1-security-administration.js';
 import { SecurityDefinitionService, SecurityDefinitionStore, securityChecksum, type SecurityDocument, type SecurityRecord } from '@ui-platform/i-am/definitions';
@@ -16,8 +18,15 @@ import { prepareDevelopmentDataset, bootstrapDevelopmentDataset } from '@ui-plat
 import { createRequire } from 'node:module';
 import { createServer as createViteServer } from 'vite';
 import { generateForm, type ArtifactMetadata } from '@ui-platform/visual-artifacts';
-import { createBuilderDevelopmentHost } from '../src/server/builder-development-host.js';
+import { createBuilderDevelopmentHost, type BuilderDevelopmentHostConfig } from '../src/server/builder-development-host.js';
 import { AutomationStore } from '../src/server/automation-store.js';
+import { developmentDatasetResourceAuthority } from '../src/server/development-dataset-resource-authority.js';
+import { DatasetDevelopment } from '../src/server/dataset-development.js';
+import { DevelopmentApplicationRuntime } from '../src/server/development-application-runtime.js';
+import { ArtifactEditorWorkspace } from '../src/server/artifact-editor.js';
+import { ArtifactEditorSecurity } from '../src/server/editor-security.js';
+import * as applications from '../src/server/applications.js';
+import * as compositionLock from '../src/server/composition-lock.js';
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); }, 60_000);
@@ -25,6 +34,297 @@ const doc = (definition: SecurityRecord): SecurityDocument => ({ format: 'ui-pla
 const platformScope = { resource: { authorityId: V1_AUTHORITY_ID, applicationId: null, kind: 'system' as const, id: 'platform' }, descendants: true };
 const dataPermissions = ['dataset.read', 'dataset.create', 'dataset.update', 'dataset.delete', 'dataset.write'];
 const editorPermissions = ['ui.artifact.view', 'ui.artifact.edit', 'ui.artifact.admin', 'ui.application.view', 'ui.application.edit', 'ui.page.view', 'ui.page.edit'];
+
+it('WP3: verified Dataset scopes keep Author management and isolate disposable attendance roles', async () => {
+  vi.stubEnv('NODE_ENV', 'development');
+  cleanup.push(async () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+  const root = await mkdtemp(path.join(tmpdir(), 'wp3-attendance-scopes-'));
+  cleanup.push(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const apps = path.join(root, 'apps'), appKey = 'attendance-test';
+  const appRoot = path.join(apps, appKey), applicationId = randomUUID();
+  const datasetsRoot = path.join(root, 'builder-datasets');
+  const registryFile = path.join(root, 'applications.sqlite'), policyStore = path.join(root, 'policy.sqlite');
+  const json = (file: string, value: unknown) => writeFile(file, JSON.stringify(value));
+  await mkdir(appRoot, { recursive: true });
+  await ensureV1DevelopmentApplication(apps);
+  await json(path.join(appRoot, 'app.manifest.json'), { appId: applicationId });
+  await json(path.join(appRoot, 'app.settings.json'), { application: { status: 'active' } });
+  const registry = new DevelopmentApplicationRegistry(registryFile, apps);
+  cleanup.push(async () => registry.close());
+  registry.registerCreated({ key: appKey, appId: applicationId, status: 'active', valid: true }, developmentUsers[0].id);
+  const otherAppId = randomUUID(), otherRoot = path.join(apps, 'other-app');
+  await mkdir(otherRoot);
+  await json(path.join(otherRoot, 'app.manifest.json'), { appId: otherAppId });
+  await json(path.join(otherRoot, 'app.settings.json'), { application: { status: 'active' } });
+  registry.registerCreated({ key: 'other-app', appId: otherAppId, status: 'active', valid: true }, developmentUsers[0].id);
+  vi.spyOn(applications, 'appPath').mockImplementation(key => path.join(apps, key));
+  vi.spyOn(applications, 'readApplicationOwnerId').mockImplementation(async key => registry.byKey(key)?.applicationId);
+  // This fixture sends source operations sequentially and must never take the worktree's Foundation lock.
+  vi.spyOn(compositionLock, 'withApplicationMutation').mockImplementation((_root, run) => run());
+
+  const origin = 'http://127.0.0.1:5490';
+  const scopeAuthority = developmentDatasetResourceAuthority(datasetsRoot, registry);
+  const identity = new V1DevelopmentIdentity({ enabled: true, environment: 'development', developmentRuntime: true,
+    origins: [origin], policyStorePath: policyStore, applicationRegistry: registry, datasetScopeResources: scopeAuthority });
+  cleanup.push(async () => identity.close());
+  const store = new SecurityDefinitionStore(policyStore);
+  cleanup.push(async () => store.close());
+  const setupHandle = {};
+  const setup = await initializeDevelopmentPlatformSecurity(new SecurityDefinitionService(store), { async verify(context) {
+    if (context !== setupHandle) throw new Error('LOCAL_SETUP_DENIED');
+    return { operatorId: 'disposable-pilot-operator', deploymentId: developmentSecurityConfiguration.deploymentId, strong: true as const,
+      capabilityId: developmentSecurityConfiguration.bootstrapCapabilityId };
+  } }, developmentSecurityScopes, developmentSecurityConfiguration, {
+    context: setupHandle, administratorUserId: developmentUsers[1].id,
+    grantablePermissionIds: [...editorPermissions, ...dataPermissions],
+    capabilityDefinitions: dataPermissions.map(id => ({ id, applicableKinds: ['dataset', 'field'] })),
+    applicationAnchors: [{ applicationId: V1_FIXTURE_APPLICATION_ID, administratorUserId: developmentUsers[0].id }],
+    expectedRevision: store.revision(), reason: 'Disposable attendance verification',
+  });
+  expect(setup.status, JSON.stringify(setup)).toBe('activated');
+
+  const workspace = new ArtifactEditorWorkspace(appRoot, appKey, () => {});
+  const editor = new ArtifactEditorSecurity({ enabled: true, environment: 'development', developmentRuntime: true,
+    origins: [origin], workspace: async () => workspace, applicationOwner: applications.readApplicationOwnerId,
+    trustedDevelopmentUser: request => identity.currentUser(request),
+    authorizer: { can: (principal, operation, scope) => identity.authorizeEditor(principal.subjectId, operation, scope) },
+    ownership: {}, fixtures: developmentUsers.map(user => ({ subjectId: user.id, label: user.email,
+      roleIds: [], applicationKeys: [appKey], isDevelopmentFixture: true })),
+  });
+  cleanup.push(async () => editor.close());
+  const runtime = new DevelopmentApplicationRuntime(undefined, policyStore, registry, identity, [origin]);
+  const manager = new DatasetDevelopment({ root: datasetsRoot, policyStore, registryFile, applicationsRoot: apps,
+    identity, security: editor, registry, runtime, datasetScopeResources: scopeAuthority, workspace: () => workspace });
+  cleanup.push(() => manager.close());
+
+  // Dispatch the actual HTTP handlers in process so verification does not depend on loopback client access.
+  function request(handler: RequestListener, url: string, method: string, headers: Record<string, string>, body?: string | Buffer) {
+    return new Promise<{ status: number; headers: Record<string, string>; value: any; bytes: Buffer }>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error(`Disposable handler did not complete ${method} ${url}`)), 25_000);
+      const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(body)]), { method, url,
+        headers: { host: new URL(origin).host, ...headers }, socket: { remoteAddress: '127.0.0.1' } });
+      const res = { status: 200, headers: {} as Record<string, string>,
+        setHeader(key: string, value: string) { this.headers[key] = value; return this; },
+        writeHead(status: number, headers?: Record<string, string>) { this.status = status; Object.assign(this.headers, headers); return this; },
+        end(raw?: string | Buffer) {
+          clearTimeout(timeout);
+          const bytes = Buffer.from(raw ?? '');
+          resolve({ status: this.status, headers: this.headers, value: bytes.length ? JSON.parse(bytes.toString('utf8')) : undefined, bytes });
+          return this;
+        },
+      };
+      Promise.resolve().then(() => handler(req as unknown as IncomingMessage, res as unknown as ServerResponse))
+        .then((handled: unknown) => {
+          if (handled === false) throw new Error(`Disposable handler refused ${method} ${url}`);
+        }).catch(error => { clearTimeout(timeout); reject(error); });
+    });
+  }
+  const listeners = new Map<string, RequestListener>();
+  const listen = Server.prototype.listen;
+  vi.spyOn(Server.prototype, 'listen').mockImplementation(function (this: Server, ...args: any[]) {
+    this.once('listening', () => {
+      const address = this.address();
+      if (address && typeof address !== 'string') listeners.set(String(address.port), this.listeners('request')[0] as RequestListener);
+    });
+    return Reflect.apply(listen, this, args);
+  });
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = new URL(String(input));
+    const listener = url.hostname === '127.0.0.1' && listeners.get(url.port);
+    if (!listener) throw new Error('UNEXPECTED_DISPOSABLE_TEST_DESTINATION');
+    const body = init?.body && (typeof init.body === 'string' || Buffer.isBuffer(init.body)) ? init.body : undefined;
+    const result = await request(listener, url.pathname, init?.method ?? 'GET', Object.fromEntries(new Headers(init?.headers)), body);
+    return new Response(new Uint8Array(result.bytes), { status: result.status, headers: result.headers });
+  });
+  const send = (handler: RequestListener, url: string, headers: Record<string, string>, body?: unknown) =>
+    request(handler, url, body === undefined ? 'GET' : 'POST', headers, body === undefined ? undefined : JSON.stringify(body));
+  const common = { origin, 'content-type': 'application/json' };
+  async function login(user: typeof developmentUsers[number], withEditor = false) {
+    const route = '/api/development-identity/session';
+    const session = await send(identity.handle.bind(identity), route, common);
+    const headers: Record<string, string> = { ...common, cookie: session.headers['set-cookie'].split(';')[0],
+      'x-v1-csrf': session.value.csrfToken };
+    const signedIn = await send(identity.handle.bind(identity), route, headers, { email: user.email });
+    expect(signedIn.value.user.userId).toBe(user.id);
+    if (withEditor) {
+      const session = await send(editor.handle.bind(editor), '/api/editor/session', headers);
+      headers.cookie += '; ' + session.headers['set-cookie'].split(';')[0];
+      headers['x-editor-csrf'] = session.value.csrfToken;
+      headers['x-editor-revision'] = session.value.revision;
+    }
+    return headers;
+  }
+  const [author, admin, leader, viewer, reader] = await Promise.all(developmentUsers.slice(0, 5).map((user, index) => login(user, index === 0)));
+  const api = `/api/apps/${appKey}`;
+  const adminRequest = (url: string, body: unknown) => send(identity.handleAdministration.bind(identity), api + url, admin, body);
+  expect((await adminRequest('/onboarding', { administratorUserId: developmentUsers[0].id, reason: 'Disposable app onboarding' })).value.status).toBe('activated');
+  type Rule = Extract<SecurityRecord, { kind: 'permission-set' }>['rules'][number];
+  const owner = { kind: 'application' as const, applicationId };
+  const resource = (id: string) => ({ authorityId: V1_AUTHORITY_ID, applicationId, kind: 'dataset' as const, id });
+  const appScope = { descendants: true, resource: { ...resource(applicationId), kind: 'application' as const } };
+  const grant = (permissionId: string, datasetId?: string, fields?: string[]) => ({
+    id: randomUUID(), permissionId, effect: 'allow' as const, scope: datasetId ? { resource: resource(datasetId), descendants: true } : appScope,
+    ...(fields ? { fields } : {}),
+  });
+  function role(name: string, userIndex: number, rules: Rule[]): SecurityRecord[] {
+    const base = (id: string) => ({ name, id, key: id, owner, status: 'active' as const });
+    return [
+      { ...base(`${name}.set`), kind: 'permission-set', includes: [], rules },
+      { ...base(`${name}.role`), kind: 'role', permissionSets: [{ id: `${name}.set` }] },
+      { id: `${name}.assignment`, kind: 'role-assignment', status: 'active', scope: appScope,
+        userId: developmentUsers[userIndex].id, roleId: `${name}.role`, startsAt: '2026-01-01T00:00:00Z', endsAt: null },
+    ];
+  }
+  async function activate(records: SecurityRecord[]) {
+    const documents = store.documents();
+    const staged = await adminRequest('/security/stage', { expectedRevision: store.revision(), reason: 'Scoped attendance verification',
+      changes: records.map(definition => {
+        const old = documents.find(entry => entry.definition.id === definition.id);
+        return { document: doc(definition), ...(old ? { expectedChecksum: securityChecksum(old) } : {}) };
+      }) });
+    expect(staged.value.activatable, JSON.stringify(staged.value)).toBe(true);
+    return adminRequest('/security/activate', { candidateId: staged.value.id, checksum: staged.value.checksum,
+      expectedRevision: staged.value.baseRevision, reason: 'Scoped attendance verification' });
+  }
+  const appliedSchemas = [
+    ['scout', ['firstName', 'lastName', 'active']], ['patrol', ['name', 'active']], ['assignment', ['patrolId', 'revision']],
+    ['event', ['name', 'eventDate', 'eventType']],
+    ['attendance', ['eventId', 'scoutId', 'status', 'scoutNameAtCapture', 'patrolId', 'patrolNameAtCapture', 'rosterSize']],
+  ] as const;
+  const [scoutId, patrolId, assignmentId, eventId, attendanceId] = appliedSchemas.map(([id]) => id);
+  const former = [scoutId, patrolId, assignmentId];
+  const readPermission = 'dataset.read', createPermission = 'dataset.create', writePermission = 'dataset.write', updatePermission = 'dataset.update';
+  const normalRules = (legacyPermissions: string[]) => former.flatMap(id => legacyPermissions.map(permission => grant(permission, id)));
+  const general = editorPermissions.map(permission => grant(permission));
+  const authorRole = (rules: Rule[]) => role('author', 0, [...general, ...rules]);
+  expect((await activate(authorRole([]))).value.status).toBe('activated');
+  for (const [id, keys] of appliedSchemas) {
+    const directory = path.join(appRoot, 'datasets', id);
+    await mkdir(directory, { recursive: true });
+    await json(path.join(directory, 'artifact.json'), { schemaVersion: 1, definitionVersion: 1, artifactId: id, artifactType: 'dataset', name: id, files: { definition: 'dataset.json' } });
+    await json(path.join(directory, 'dataset.json'), { definitionType: 'dataset-schema', definitionFormatVersion: 1,
+      dataset: { id, key: id, name: id, pluralName: id + ' records' },
+      fields: [{ id: `${id}-id`, key: 'id', type: 'id', required: true }, ...keys.map(key => ({ id: `${id}-${key}`, key,
+        type: key === 'active' ? 'boolean' : key === 'rosterSize' ? 'number' : 'string', required: !['patrolId','patrolNameAtCapture'].includes(key) }))] });
+  }
+  const manage = (suffix: string, body?: unknown) => send(manager.handle.bind(manager), api + '/datasets/' + suffix, author, body);
+  const discovery = await manage('discovery');
+  expect(discovery.status, JSON.stringify(discovery.value)).toBe(200);
+  async function action(id: string, operation: string, options = {}) {
+    const locator = discovery.value.find((entry: { artifactId: string }) => entry.artifactId === id).locator;
+    const status = await manage('status?locator=' + encodeURIComponent(locator));
+    expect(status.status, `${id}: ${JSON.stringify(status.value)}`).toBe(200);
+    const result = await manage(operation, { locator, expectedChecksum: status.value.sourceChecksum, confirmed: true, ...options });
+    expect(result.status, `${id} ${operation}: ${JSON.stringify(result.value)}`).toBe(200);
+    return result.value;
+  }
+  const assignment = { ownerDatasetId: scoutId, targetDatasetId: patrolId, targetActiveField: 'active' };
+  // Prepare the existing four Datasets as applied fixtures. The new Attendance
+  // Dataset below exercises actual Author Validate and Apply under scoped policy.
+  await Promise.all([...former, eventId].map(async id => {
+    const locator = discovery.value.find((entry: { artifactId: string }) => entry.artifactId === id).locator;
+    const { checksum: sourceChecksum } = await workspace.load(locator);
+    const schema = JSON.parse(await readFile(path.join(appRoot, 'datasets', id, 'dataset.json'), 'utf8'));
+    const directory = path.join(datasetsRoot, applicationId, id);
+    const applied = await bootstrapDevelopmentDataset({ owner: { applicationIdForKey: key => registry.byKey(key)?.applicationId,
+      isCurrentOwner: id => !!registry.provisioning.resolve(id) }, authorityId: V1_AUTHORITY_ID, systemResourceId: 'platform',
+      applicationKey: appKey, root: path.join(directory, 'domain'), schema,
+      registration: await prepareDevelopmentDataset(applicationId, schema) });
+    const config: BuilderDevelopmentHostConfig = { ...applied, paths: { ...applied.paths, policyStore }, port: 0,
+      identity: { enabled: true, allowLegacyToken: false, token: randomUUID(), trustedUiServerKey: randomUUID(),
+        applicationId, userId: developmentUsers[0].id, authorityId: V1_AUTHORITY_ID },
+      permissions: { operation: { read: readPermission, create: createPermission, update: updatePermission, delete: 'dataset.delete' },
+        field: { read: readPermission, write: writePermission, filter: readPermission, sort: readPermission } },
+      automation: { workflowsRoot: path.join(root, 'workflows'), triggersRoot: path.join(root, 'triggers') },
+      management: { registryFile, applicationsRoot: apps }, ...(id === assignmentId ? { assignment } : {}),
+    };
+    if (id === assignmentId) await json(path.join(directory, 'assignment.json'), { sourceChecksum, references: assignment });
+    await json(path.join(directory, 'host.json'), { sourceChecksum, config });
+  }));
+  const firstRevision = await scopeAuthority.revision();
+  expect(await scopeAuthority.resolve(resource(eventId))).toMatchObject({ status: 'active', parent: appScope.resource });
+  expect(runtime.connectedDatasets(applicationId)).toEqual([]);
+  await expect(scopeAuthority.resolve(resource(attendanceId))).resolves.toBeUndefined();
+  await expect(scopeAuthority.resolve({ ...resource(eventId), applicationId: otherAppId })).resolves.toBeUndefined();
+  await expect(scopeAuthority.resolve({ ...resource(eventId), authorityId: 'foreign' })).resolves.toBeUndefined();
+  const field = { ...resource(eventId), kind: 'field' as const, id: 'event-id', parentId: eventId };
+  expect(await scopeAuthority.resolve(field)).toMatchObject({ parent: resource(eventId) });
+  await expect(scopeAuthority.resolve({ ...field, parentId: scoutId })).resolves.toBeUndefined();
+  const deployment = path.join(datasetsRoot, applicationId, eventId, 'host.json');
+  const savedDeployment = await readFile(deployment, 'utf8');
+  const stale = JSON.parse(savedDeployment);
+  stale.config.serving.fingerprint = 'sha256:' + '0'.repeat(64);
+  await expect(scopeAuthority.withVerifiedSnapshot!(() => json(deployment, stale))).rejects.toThrow('RESOURCE_REVISION_CHANGED');
+  await expect(scopeAuthority.resolve(resource(eventId))).resolves.toBeUndefined();
+  expect(await scopeAuthority.revision()).not.toBe(firstRevision);
+  await writeFile(deployment, savedDeployment);
+  expect(await scopeAuthority.revision()).toBe(firstRevision);
+
+  const scopedAuthor = authorRole(normalRules([readPermission, createPermission, updatePermission, writePermission]));
+  for (const invalid of [grant(readPermission, attendanceId), { ...grant(readPermission, eventId), fields: ['scout-id'] }]) {
+    const previousRevision = store.revision();
+    const rejected = await activate(role('invalid', 4, [invalid]));
+    expect(rejected.value).toMatchObject({ status: 'rejected', diagnostics: [{ code: 'RESOURCE_REFERENCE_INVALID' }] });
+    expect(store.revision()).toBe(previousRevision);
+  }
+  expect((await activate(scopedAuthor)).value.status).toBe('activated');
+  expect((await manage('discovery')).status).toBe(200);
+  expect((await action(attendanceId, 'validate')).validated).toBe(true);
+  expect((await action(attendanceId, 'apply')).applied).toBe(true);
+  expect(await scopeAuthority.revision()).not.toBe(firstRevision);
+  const captureRules = [eventId, attendanceId].flatMap(id => [readPermission, createPermission, writePermission].map(permission => grant(permission, id)));
+  expect((await activate([
+    ...role('leader', 2, [...normalRules([readPermission, createPermission, writePermission, updatePermission]), ...captureRules,
+      grant(updatePermission, attendanceId, ['attendance-id', 'attendance-status'])]),
+    ...role('viewer', 3, normalRules([readPermission])),
+    ...role('reader', 4, [grant(readPermission, eventId), grant(readPermission, attendanceId)]),
+  ])).value.status).toBe('activated');
+  for (const id of [...former, eventId, attendanceId]) expect((await action(id, 'connect')).connection).toBe('ready');
+
+  const data = (op: string, headers: Record<string, string>, body: unknown) => send(runtime.handle.bind(runtime), api + '/application-data/' + op, headers, body);
+  const write = (actor: Record<string, string>, datasetId: string, operation: string, ...records: Record<string, unknown>[]) =>
+    data('operations', actor, { datasetId, operation, records });
+  const read = (actor: Record<string, string>, datasetId: string, ...select: string[]) => data('queries', actor, { datasetId, select, requireComplete: true });
+  async function committed(actor: Record<string, string>, datasetId: string, operation: string, ...records: Record<string, unknown>[]) {
+    const result = await write(actor, datasetId, operation, ...records);
+    expect(result.value?.committed, `${datasetId} ${operation}: ${result.status} ${JSON.stringify(result.value)}`).toBe(true);
+  }
+  const scout = { id: 's-1', firstName: 'Casey', lastName: 'Scout', active: true };
+  const unassigned = { id: 's-2', firstName: 'Taylor', lastName: 'Scout', active: true };
+  const patrol = { id: 'p-1', name: 'Eagles', active: true };
+  for (const [id, row] of [[scoutId, scout], [patrolId, patrol], [assignmentId, { id: scout.id, patrolId: patrol.id }]] as const) {
+    await committed(author, id, 'insert', row);
+    for (const actor of [author, viewer, leader]) expect((await read(actor, id, ...Object.keys(row))).value).toEqual([row]);
+    expect((await write(viewer, id, 'update', row)).value.committed).toBe(false);
+  }
+  const eventRow = { id: 'meeting-1', name: 'Meeting', eventDate: '2026-11-19', eventType: 'Troop Meeting' };
+  await committed(leader, eventId, 'insert', eventRow);
+  await committed(author, scoutId, 'insert', unassigned);
+  const activeRoster = (await read(leader, scoutId, ...Object.keys(scout))).value;
+  expect(activeRoster).toEqual([scout, unassigned]);
+  const captureBase = { eventId: eventRow.id, rosterSize: activeRoster.length, status: 'not-recorded' };
+  const captured = { ...captureBase, id: 'meeting-1:s-1', scoutId: scout.id, scoutNameAtCapture: 'Casey Scout',
+    patrolId: patrol.id, patrolNameAtCapture: patrol.name };
+  const capturedUnassigned = { ...captureBase, id: 'meeting-1:s-2', scoutId: unassigned.id, scoutNameAtCapture: 'Taylor Scout' };
+  await committed(leader, attendanceId, 'insert', captured, capturedUnassigned);
+  expect((await read(leader, attendanceId, ...Object.keys(captured))).value).toEqual([captured, capturedUnassigned]);
+  await committed(leader, attendanceId, 'update', { id: captured.id, status: 'present' });
+  expect((await write(leader, attendanceId, 'update', { status: 'absent' })).value.committed).toBe(false);
+  for (const [key, value] of Object.entries({ scoutNameAtCapture: 'Denied name', patrolId: 'p-2',
+    patrolNameAtCapture: 'Denied patrol', scoutId: unassigned.id, eventId: 'meeting-2', rosterSize: 3 })) {
+    expect((await write(leader, attendanceId, 'update', { id: captured.id, status: 'absent', [key]: value })).value.committed).toBe(false);
+  }
+  expect((await write(leader, eventId, 'update', { id: eventRow.id, name: 'Denied' })).value.committed).toBe(false);
+  expect((await read(reader, eventId, ...Object.keys(eventRow))).value).toEqual([eventRow]);
+  expect((await read(reader, attendanceId, ...Object.keys(captured))).value).toEqual([{ ...captured, status: 'present' }, capturedUnassigned]);
+  expect((await write(reader, attendanceId, 'update', { id: captured.id, status: 'absent' })).value.committed).toBe(false);
+  for (const [id, row] of [[eventId, eventRow], [attendanceId, captured]] as const) {
+    const unauthorizedRow = { ...row, id: row.id + '-other' };
+    for (const actor of [author, viewer]) expect((await read(actor, id, 'id')).status).toBe(403);
+    for (const actor of [author, viewer, reader]) expect((await write(actor, id, 'insert', unauthorizedRow)).value.committed).toBe(false);
+    expect((await read(common, id, 'id')).status).toBe(401);
+  }
+}, 300_000);
 
 it('WP3: Builder authoring, activation, serving, protected CRUD, security and restart', async () => {
   const previousEnv = process.env.NODE_ENV; process.env.NODE_ENV = 'development';
