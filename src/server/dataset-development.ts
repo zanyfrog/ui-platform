@@ -1,8 +1,9 @@
 import path from 'node:path';
-import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile, rename, realpath } from 'node:fs/promises';
-import { bootstrapDevelopmentDataset, prepareDevelopmentDataset, inspectDevelopmentDataset, datasetSchemaCapabilities, type DatasetScopeResourceAuthority } from '@ui-platform/dataset-operations';
+import { bootstrapDevelopmentDataset, prepareDevelopmentDataset, inspectDevelopmentDataset, runDevelopmentSchemaTransition, datasetSchemaCapabilities, type DatasetScopeResourceAuthority } from '@ui-platform/dataset-operations';
+import { DatasetMigrationPreviewError, DevelopmentDatasetMigrationPreviews, issueDevelopmentActorAssertion, type BooleanMigrationPreviewInput } from '@ui-platform/dataset-operations';
 import { appPath, readApplicationOwnerId } from './applications.js';
 import { createBuilderDevelopmentHost, type BuilderDevelopmentHostConfig } from './builder-development-host.js';
 import { withApplicationMutation } from './composition-lock.js';
@@ -41,20 +42,25 @@ export function connectionDatasetIds(persisted: unknown): string[] {
 export class DatasetDevelopment {
   private readonly hosts = new Map<string, { applicationId: string; datasetId: string; server: Server; host: ReturnType<typeof createBuilderDevelopmentHost> }>();
   private readonly validated = new Map<string, string>();
+  private readonly migrationPreviews = new DevelopmentDatasetMigrationPreviews();
   constructor(private readonly options: { root: string; policyStore: string; registryFile: string; applicationsRoot: string;
     identity: V1DevelopmentIdentity; security: ArtifactEditorSecurity; registry: DevelopmentApplicationRegistry;
     runtime: DevelopmentApplicationRuntime; datasetScopeResources?: DatasetScopeResourceAuthority; workspace(key: string): ArtifactEditorWorkspace }) {}
   async close() {
     for (const entry of this.hosts.values()) {
       this.options.runtime.disconnectManaged(entry.applicationId, entry.datasetId);
-      await new Promise<void>(resolve => entry.server.close(() => resolve())); entry.host.close();
+      await Promise.all([entry.host.close(), new Promise<void>(resolve => entry.server.close(() => resolve()))]);
     }
     this.hosts.clear();
   }
   async handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
     const url = new URL(req.url ?? '/', 'http://localhost');
-    const match = /^\/api\/apps\/([^/]+)\/datasets(?:\/(capabilities|create|status|validate|apply|connect|discovery|assignment))?$/.exec(url.pathname);
+    const match = /^\/api\/apps\/([^/]+)\/datasets(?:\/(capabilities|create|status|validate|apply|connect|discovery|assignment|migration\/(?:preview|apply)))?$/.exec(url.pathname);
     if (!match) return false;
+    const action = () => this.handleDatasetRequest(req, res, url, match);
+    return req.method === 'POST' && ['connect', 'migration/apply'].includes(match[2]) ? this.options.identity.withDatasetRecoveryAuthority(action) : action();
+  }
+  private async handleDatasetRequest(req: IncomingMessage, res: ServerResponse, url: URL, match: RegExpExecArray): Promise<boolean> {
     const send = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(value));
     try {
       if (process.env.NODE_ENV !== 'development' || !import.meta.url.endsWith('.ts')) reject('DATASET_DEVELOPMENT_ONLY', 403);
@@ -65,10 +71,13 @@ export class DatasetDevelopment {
       const workspace = this.options.workspace(key);
       let input: Record<string, unknown> = {};
       if (mutation) { let text = ''; for await (const chunk of req) { text += chunk; if (text.length > 65536) reject('DATASET_REQUEST_TOO_LARGE', 413); } input = JSON.parse(text || '{}'); }
-      const allowedKeys = action === 'create' ? ['name'] : ['locator', 'expectedChecksum', 'confirmed', ...(action === 'assignment' ? ['ownerDatasetId', 'targetDatasetId', 'targetActiveField'] : [])];
+      const allowedKeys = action === 'create' ? ['name'] : ['locator', 'expectedChecksum', 'confirmed',
+        ...(action === 'assignment' ? ['ownerDatasetId', 'targetDatasetId', 'targetActiveField'] : []),
+                ...(action === 'migration/preview' || action === 'migration/apply' ? ['selectedDefault'] : []),
+        ...(action === 'migration/apply' ? ['previewToken', 'mode', 'fillApproved'] : [])];
       if (Object.keys(input).some(k => !allowedKeys.includes(k)) || !['GET', 'POST'].includes(req.method ?? '')) reject('DATASET_REQUEST_INVALID', 400);
       const resource = { authorityId: V1_AUTHORITY_ID, applicationId: appId, kind: 'artifact' as const, id: 'datasets', parentId: appId };
-      const permission = mutation ? ['apply', 'connect', 'assignment'].includes(action) ? 'ui.artifact.admin' : 'ui.artifact.edit' : 'ui.artifact.view';
+      const permission = mutation ? ['apply', 'connect', 'assignment', 'migration/preview', 'migration/apply'].includes(action) ? 'ui.artifact.admin' : 'ui.artifact.edit' : 'ui.artifact.view';
       const authority = this.options.identity.captureAdmission(req, permission, resource);
       const admit = async () => {
         this.options.security.workspacePrincipal(req, mutation); await authority();
@@ -132,7 +141,7 @@ export class DatasetDevelopment {
           if (deployment) {
             if (deployment.config.pin.appId !== appId || deployment.config.pin.datasetId !== id) reject('DATASET_DEPLOYMENT_OWNER_INVALID');
             try { appliedSchema = (await inspectDevelopmentDataset(deployment.config)).schema; applied = true; } catch { diagnostic = 'DATASET_APPLIED_VERIFICATION_FAILED'; }
-            if (deployment.sourceChecksum !== artifact.checksum) diagnostic = 'DATASET_SOURCE_DIFFERS_FROM_APPLIED_MIGRATION_UNSUPPORTED';
+            if (applied && deployment.sourceChecksum !== artifact.checksum) diagnostic = 'DATASET_SOURCE_DIFFERS_FROM_APPLIED';
           } else if (await optionalJson(path.join(directory, 'attempt.json'))) diagnostic = 'DATASET_ACTIVATION_INCOMPLETE';
           return { sourceChecksum: artifact.checksum, sourceValid: artifact.validation.valid,
             validated: this.validated.get(`${appId}:${id}`) === artifact.checksum,
@@ -142,10 +151,77 @@ export class DatasetDevelopment {
             ...(diagnostic ? { diagnostic } : {}), capabilities: datasetSchemaCapabilities };
         };
         if (action === 'status' && !mutation) { const value = await status(); await assertSource(); send(200, value); return true; }
-        if (!mutation || !['validate', 'apply', 'connect', 'assignment'].includes(action)) reject('DATASET_REQUEST_INVALID', 400);
+        if (!mutation || !['validate', 'apply', 'connect', 'assignment', 'migration/preview', 'migration/apply'].includes(action)) reject('DATASET_REQUEST_INVALID', 400);
         if (!artifact.validation.valid) reject('DATASET_SOURCE_INVALID', 422);
         const schema = JSON.parse(artifact.files.find(f => f.role === 'definition')!.content) as AuthoringDatasetSchema;
         if (schema.dataset.id !== id) reject('DATASET_ID_MISMATCH', 422);
+        const hostKey = JSON.stringify([appId, id]);
+        const createHost = (config: BuilderDevelopmentHostConfig) => createBuilderDevelopmentHost(config,
+          (appId, query, trusted) => this.options.runtime.assignmentReferenceRead(appId, query, trusted),
+          this.options.datasetScopeResources);
+        const retireHost = async () => {
+          const previous = this.hosts.get(hostKey);
+          if (!previous) return;
+          this.options.runtime.disconnectManaged(appId, id);
+          this.hosts.delete(hostKey);
+          await Promise.all([previous.host.close(), new Promise<void>(resolve => previous.server.close(() => resolve()))]);
+        };
+        if (action === 'migration/preview' || action === 'migration/apply') {
+          if (!deployment) reject('DATASET_APPLY_REQUIRED');
+          const actorId = this.options.identity.currentUser(req);
+          if (!actorId || deployment.config.pin.appId !== appId || deployment.config.pin.datasetId !== id) reject('DATASET_AUTHORITY_DENIED', 403);
+          if (typeof input.selectedDefault !== 'boolean') {
+            throw new EditorRequestError(422, 'DATASET_MIGRATION_DEFAULT_REQUIRED', 'Select Yes or No to confirm the saved schema default.');
+          }
+          const config = deployment.config;
+          const policyStamp = this.options.identity.policyDigest();
+          const assertPolicy = () => {
+            if (this.options.identity.policyDigest() !== policyStamp) {
+              throw new DatasetMigrationPreviewError('DATASET_MIGRATION_PREVIEW_STALE', 'Permissions changed. Run preview again.');
+            }
+          };
+          const migrationInput: Omit<BooleanMigrationPreviewInput, 'config' | 'assertAdmission'> = {
+            schema, sourceChecksum: artifact.checksum, actorId, selectedDefault: input.selectedDefault, policyStamp,
+            async authorizeRecords(check) {
+              const authorization = new IncomingMessage(req.socket);
+              authorization.headers.authorization = 'Bearer ' + issueDevelopmentActorAssertion(config.identity.trustedUiServerKey!, {
+                userId: actorId, applicationId: appId, authorityId: V1_AUTHORITY_ID, policyDigest: policyStamp,
+              });
+              const host = createHost(config);
+              try { await host.authorizeBooleanMigration(check, authorization); }
+              catch (error) {
+                const code = (error as Error).message;
+                if (code === 'DATASET_SCHEMA_GENERATION_STALE' || code === 'DATASET_MIGRATION_PREVIEW_STALE') {
+                  throw new DatasetMigrationPreviewError('DATASET_MIGRATION_PREVIEW_STALE', 'The Dataset or its records changed. Run preview again.');
+                }
+                                if (code.includes('RECOVERY_REQUIRED')) throw error;
+                if (code === 'IMPORT_ACTIVE_TRIGGERS') {
+                  throw new DatasetMigrationPreviewError('DATASET_MIGRATION_ACTIVE_TRIGGERS',
+                    'Fill is blocked by enabled Dataset triggers. Correct the records through normal protected updates, then preview again.');
+                }
+                throw new EditorRequestError(403, 'DATASET_MIGRATION_RECORD_AUTHORITY_DENIED',
+                  'Migration needs complete read access to the field and update access to every value being filled. Verify your Dataset permissions.');
+              } finally { await host.close(); }
+            },
+          };
+          if (action === 'migration/preview') {
+            const preview = await this.migrationPreviews.preview({ ...migrationInput, config,
+              async assertAdmission() { await assertSource(); assertPolicy(); } });
+            send(200, preview); return true;
+          }
+          if (input.confirmed !== true) reject('DATASET_EXPLICIT_CONFIRMATION_REQUIRED', 400);
+          if (typeof input.previewToken !== 'string' || (input.mode !== 'require-clean' && input.mode !== 'fill-missing') ||
+              (input.fillApproved !== undefined && typeof input.fillApproved !== 'boolean')) reject('DATASET_MIGRATION_REQUEST_INVALID', 400);
+          const applied = await runDevelopmentSchemaTransition({
+            deploymentFile, root: path.join(directory, 'domain'), appId, datasetId: id, applicationKey: key,
+            assertAuthority: assertSource, createHost, retireHost,
+            migration: { previews: this.migrationPreviews, input: migrationInput, assertPolicy,
+              approval: { mode: input.mode, previewToken: input.previewToken, fillApproved: input.fillApproved } },
+          });
+          deployment = applied.deployment;
+          await applied.host.close();
+          send(200, await status()); return true;
+        }
         const assignmentFile = path.join(directory, 'assignment.json');
         if (action === 'assignment') {
           if (deployment || await optionalJson(path.join(directory, 'attempt.json'))) reject('ASSIGNMENT_CONFIGURATION_ALREADY_APPLIED');
@@ -170,12 +246,11 @@ export class DatasetDevelopment {
         await assertSource(); this.validated.set(`${appId}:${id}`, artifact.checksum);
         if (action === 'validate') { const value = await status(); await assertSource(); send(200, value); return true; }
         if (input.confirmed !== true) reject('DATASET_EXPLICIT_CONFIRMATION_REQUIRED', 400);
-        if (deployment && deployment.sourceChecksum !== artifact.checksum) reject('DATASET_MIGRATION_UNSUPPORTED');
+        if (action === 'apply' && deployment && deployment.sourceChecksum !== artifact.checksum) reject('DATASET_MIGRATION_UNSUPPORTED');
         const connectionFile = path.join(this.options.root, appId, 'connection.json');
         const persisted = await optionalJson<unknown>(connectionFile);
         // Legacy selection is connection metadata only; never republish or move its Dataset domain.
         const datasetIds = connectionDatasetIds(persisted);
-        const hostKey = JSON.stringify([appId, id]);
         if (action === 'apply' && !deployment) {
           await mkdir(directory, { recursive: true });
           // Exclusive durable intent survives interrupted application. Never reseed an incomplete domain.
@@ -194,15 +269,15 @@ export class DatasetDevelopment {
         }
         if (action === 'apply') { const value = await status(); await assertSource(); send(200, value); return true; }
         if (!deployment) reject('DATASET_APPLY_REQUIRED');
-        if (!this.hosts.has(hostKey)) {
-          const restored = await bootstrapDevelopmentDataset({ owner: { applicationIdForKey: k => this.options.registry.byKey(k)?.applicationId,
-            isCurrentOwner: a => !!this.options.registry.provisioning.resolve(a) }, authorityId: V1_AUTHORITY_ID, systemResourceId: 'platform', applicationKey: key,
-            root: path.join(directory, 'domain'), schema, registration: deployment.config.registration, restartPin: deployment.config.pin, assertAuthority: assertSource });
-          deployment.config.serving = restored.serving; await atomicJson(deploymentFile, deployment);
-          await assertSource();
-          const host = createBuilderDevelopmentHost(deployment.config,
-            (appId, query, trusted) => this.options.runtime.assignmentReferenceRead(appId, query, trusted),
-            this.options.datasetScopeResources);
+        {
+          if (deployment.config.pin.appId !== appId || deployment.config.pin.datasetId !== id) reject('DATASET_DEPLOYMENT_OWNER_INVALID');
+          // Managed host startup is gated by the applied journal, independent of saved draft contents.
+          const restored = await runDevelopmentSchemaTransition({
+            deploymentFile, root: path.join(directory, 'domain'), appId, datasetId: id, applicationKey: key,
+            assertAuthority: assertSource, createHost, retireHost,
+          });
+          deployment = restored.deployment;
+          const { host } = restored;
           const server = createServer(host.handler);
           try {
             await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
@@ -216,15 +291,26 @@ export class DatasetDevelopment {
             await assertSource();
             await atomicJson(connectionFile, { version: 1, datasetIds: [...new Set([...datasetIds, id])] });
           } catch (error) {
-            this.options.runtime.disconnectManaged(appId, id); this.hosts.delete(hostKey); server.close(); host.close(); throw error;
+            this.options.runtime.disconnectManaged(appId, id); this.hosts.delete(hostKey); server.close(); await host.close(); throw error;
           }
         }
         const value = await status(); await assertSource(); send(200, value); return true;
       });
     } catch (error) {
+      if (error instanceof DatasetMigrationPreviewError) {
+        send(422, { code: error.code, error: error.message }); return true;
+      }
       const failure = error as { status?: number; code?: string; message?: string };
-      send(failure.status ?? (failure.message?.startsWith('V1_') ? 403 : 409), { code: failure.code ?? failure.message ?? 'DATASET_OPERATION_FAILED', error: failure.message,
-        recovery: 'Source and permanent identities are retained. Incomplete activation requires the existing Data Services recovery procedure; no automatic retry or rollback is claimed.' });
+      const code = failure.code ?? failure.message ?? 'DATASET_OPERATION_FAILED';
+      const reconnect = 'Reconnect the applied Dataset to recover the transition. If recovery still fails, have an administrator review the journal and staging evidence.';
+      const message = code.startsWith('V1_') || code === 'DATASET_AUTHORITY_DENIED'
+        ? 'Your session or Dataset administration permission no longer authorizes this request.'
+        : code.includes('RECOVERY_REQUIRED') || code.includes('JOURNAL_') || code.includes('STAGING_CONFLICT') ||
+          code === 'SCHEMA_TRANSITION_PARTICIPANT_CONFLICT' || code === 'SCHEMA_TRANSITION_READBACK_FAILED' ? reconnect
+        : code === 'DATASET_SCHEMA_GENERATION_STALE' || code === 'SCHEMA_CANDIDATE_PARENT_CHANGED' || code === 'DATASET_SOURCE_STALE'
+          ? 'The saved or applied Dataset changed. Refresh status and run preview again.'
+        : failure.message;
+      send(failure.status ?? (code.startsWith('V1_') ? 403 : 409), { code, error: message, recovery: reconnect });
       return true;
     }
   }

@@ -205,7 +205,8 @@ it('WP3: verified Dataset scopes keep Author management and isolate disposable a
     await json(path.join(directory, 'dataset.json'), { definitionType: 'dataset-schema', definitionFormatVersion: 1,
       dataset: { id, key: id, name: id, pluralName: id + ' records' },
       fields: [{ id: `${id}-id`, key: 'id', type: 'id', required: true }, ...keys.map(key => ({ id: `${id}-${key}`, key,
-        type: key === 'active' ? 'boolean' : key === 'rosterSize' ? 'number' : 'string', required: !['patrolId','patrolNameAtCapture'].includes(key) }))] });
+        type: key === 'active' ? 'boolean' : key === 'rosterSize' ? 'number' : 'string',
+        required: !(id === patrolId && key === 'active') && !['patrolId','patrolNameAtCapture'].includes(key) }))] });
   }
   const manage = (suffix: string, body?: unknown) => send(manager.handle.bind(manager), api + '/datasets/' + suffix, author, body);
   const discovery = await manage('discovery');
@@ -242,6 +243,18 @@ it('WP3: verified Dataset scopes keep Author management and isolate disposable a
     await json(path.join(directory, 'host.json'), { sourceChecksum, config });
   }));
   const firstRevision = await scopeAuthority.revision();
+  const publications = path.join(datasetsRoot, applicationId, eventId, 'domain', 'publications');
+  await scopeAuthority.withVerifiedSnapshot!(async () => {
+    const candidates = path.join(publications, '.schema-candidates', applicationId, eventId);
+    await mkdir(candidates, { recursive: true });
+    await writeFile(path.join(candidates, 'fixture.json'), '{}');
+    const lock = path.join(publications, '.schema-writer.lock');
+    await writeFile(lock, 'fixture');
+    try {
+      expect(await scopeAuthority.resolve(resource(eventId))).toMatchObject({ status: 'active' });
+    } finally { await rm(lock); }
+  });
+  expect(await scopeAuthority.revision()).toBe(firstRevision);
   expect(await scopeAuthority.resolve(resource(eventId))).toMatchObject({ status: 'active', parent: appScope.resource });
   expect(runtime.connectedDatasets(applicationId)).toEqual([]);
   await expect(scopeAuthority.resolve(resource(attendanceId))).resolves.toBeUndefined();
@@ -324,6 +337,54 @@ it('WP3: verified Dataset scopes keep Author management and isolate disposable a
     for (const actor of [author, viewer, reader]) expect((await write(actor, id, 'insert', unauthorizedRow)).value.committed).toBe(false);
     expect((await read(common, id, 'id')).status).toBe(401);
   }
+
+  // A pending required-field draft must not block reconnecting the applied schema
+  // to correct records that lack the optional value.
+  const missingActive = { id: 'p-2', name: 'Trailblazers' };
+  await committed(author, patrolId, 'insert', missingActive);
+  await manager.close();
+  const patrolSource = path.join(appRoot, 'datasets', patrolId, 'dataset.json');
+  const patrolDraft = JSON.parse(await readFile(patrolSource, 'utf8'));
+  Object.assign(patrolDraft.fields.find((field: { key: string }) => field.key === 'active'), { required: true, default: false });
+  await json(patrolSource, patrolDraft);
+  const locator = discovery.value.find((entry: { artifactId: string }) => entry.artifactId === patrolId).locator;
+  const { checksum: expectedChecksum } = await workspace.load(locator);
+  const refused = await manage('apply', { locator, expectedChecksum, confirmed: true });
+  expect(refused).toMatchObject({ status: 409, value: { code: 'DATASET_MIGRATION_UNSUPPORTED' } });
+  const reconnected = await action(patrolId, 'connect');
+  expect(reconnected).toMatchObject({ connection: 'ready', connectedDatasetId: patrolId, publication: { version: 1 },
+    diagnostic: 'DATASET_SOURCE_DIFFERS_FROM_APPLIED' });
+  expect(reconnected.appliedSchema.fields.find((field: { key: string }) => field.key === 'active')).toMatchObject({ required: false });
+  const patrolFields = ['id', 'name', 'active'];
+  expect((await read(author, patrolId, ...patrolFields)).value).toEqual([patrol, missingActive]);
+  await committed(author, patrolId, 'update', { id: missingActive.id, active: false });
+  expect((await read(author, patrolId, ...patrolFields)).value).toEqual([patrol, { ...missingActive, active: false }]);
+
+  const previewInput = { locator, expectedChecksum, selectedDefault: false };
+  const preview = await manage('migration/preview', previewInput);
+  expect(preview).toMatchObject({ status: 200, value: { fieldId: 'patrol-active', fromVersion: 1,
+    toVersion: 2, defaultValue: false, missingCount: 0, invalidCount: 0, previewToken: expect.any(String) } });
+  expect((await manage('migration/preview', { locator, expectedChecksum })).value.code).toBe('DATASET_MIGRATION_DEFAULT_REQUIRED');
+  expect((await manage('migration/preview', { ...previewInput, expectedChecksum: 'stale' })).status).toBe(409);
+  const viewerEditor = await login(developmentUsers[3]!, true);
+  expect((await send(manager.handle.bind(manager), api + '/datasets/migration/preview', viewerEditor, previewInput)).status).toBe(403);
+  expect((await send(manager.handle.bind(manager), api + '/datasets/connect', viewerEditor,
+    { locator, expectedChecksum, confirmed: true })).status).toBe(403);
+  const applyInput = { ...previewInput, confirmed: true, mode: 'require-clean', previewToken: preview.value.previewToken };
+  expect((await send(manager.handle.bind(manager), api + '/datasets/migration/apply', viewerEditor, applyInput)).status).toBe(403);
+  const migrated = await manage('migration/apply', applyInput);
+  expect(migrated, JSON.stringify(migrated.value)).toMatchObject({ status: 200, value: {
+    applied: true, publication: { version: 2 }, connection: 'disconnected',
+  } });
+  const verified = await action(patrolId, 'connect');
+  expect(verified).toMatchObject({ applied: true, publication: { version: 2 }, connection: 'ready' });
+  expect(verified.appliedSchema.fields.find((field: { key: string }) => field.key === 'active')).toMatchObject({
+    id: 'patrol-active', required: true, default: false,
+  });
+  await committed(author, patrolId, 'insert', { id: 'p-3', name: 'Defaulted' });
+  expect((await read(author, patrolId, ...patrolFields)).value).toEqual([
+    patrol, { ...missingActive, active: false }, { id: 'p-3', name: 'Defaulted', active: false },
+  ]);
 }, 300_000);
 
 it('WP3: Builder authoring, activation, serving, protected CRUD, security and restart', async () => {
@@ -597,7 +658,7 @@ it('WP3: Builder authoring, activation, serving, protected CRUD, security and re
   const unsupported = await post('/api/apps/wp3-created/datasets/apply', { locator, expectedChecksum: sourceSave.artifact.checksum, confirmed: true }, editorHeaders);
   expect(unsupported.value.code).toBe('DATASET_MIGRATION_UNSUPPORTED');
   const sourceVersusApplied = await fetch(origin + `/api/apps/wp3-created/datasets/status?locator=${locator}`, { headers: editorHeaders }).then(r => r.json());
-  expect(sourceVersusApplied).toMatchObject({ applied: true, appliedSchema: { dataset: { name: 'Person' } }, diagnostic: 'DATASET_SOURCE_DIFFERS_FROM_APPLIED_MIGRATION_UNSUPPORTED' });
+  expect(sourceVersusApplied).toMatchObject({ applied: true, appliedSchema: { dataset: { name: 'Person' } }, diagnostic: 'DATASET_SOURCE_DIFFERS_FROM_APPLIED' });
   const restoredSource = await fetch(origin + `/api/apps/wp3-created/artifacts/${locator}`, { method: 'PUT', headers: editorHeaders,
     body: JSON.stringify({ mode: 'normal', expectedChecksum: sourceSave.artifact.checksum, files: { 'dataset.json': beforeInvalid } }) }).then(r => r.json());
   expect(restoredSource.saved).toBe(true);

@@ -1,15 +1,26 @@
 import { ApplicationDataClient, createSessionApplicationDataTransport } from '@uib/platform-core/application-data';
-import type { AuthoringDatasetSchema, DatasetDevelopmentStatus } from '../../shared/dataset-authoring.js';
+import type { AuthoringDatasetSchema, DatasetDevelopmentStatus, DatasetMigrationPreview } from '../../shared/dataset-authoring.js';
 import type { EditorRuntimeContext } from './context.js';
 import type { EditorPluginScope } from './plugins.js';
 import { createEditorSessionBinding } from './session.js';
 
 type Capabilities = DatasetDevelopmentStatus['capabilities'];
-type State = { capabilities?: Capabilities; status?: DatasetDevelopmentStatus; message?: string; records?: Record<string, unknown>[]; assignment?: { ownerDatasetId: string; targetDatasetId: string; targetActiveField: string } };
+type State = { capabilities?: Capabilities; status?: DatasetDevelopmentStatus; message?: string; records?: Record<string, unknown>[]; assignment?: { ownerDatasetId: string; targetDatasetId: string; targetActiveField: string };
+  migrationPreview?: { sourceChecksum: string; result: DatasetMigrationPreview } };
 const states = new WeakMap<EditorRuntimeContext, State>();
 const stateFor = (context: EditorRuntimeContext) => { let state = states.get(context); if (!state) { state = {}; states.set(context, state); } return state; };
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string) { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; return node; }
 function button(label: string, action: () => void, disabled = false) { const node = el('button', label); node.type = 'button'; node.disabled = disabled; node.onclick = action; return node; }
+function booleanDefault(labelText: string, emptyLabel: string, value?: boolean) {
+  const label = el('label', labelText), select = el('select');
+  select.setAttribute('aria-label', labelText);
+  for (const [optionValue, text] of [['', emptyLabel], ['true', 'Yes'], ['false', 'No']]) {
+    const option = el('option', text); option.value = optionValue; select.append(option);
+  }
+  select.value = value === undefined ? '' : String(value);
+  label.append(select);
+  return { label, select };
+}
 function source(context: EditorRuntimeContext) {
   const file = context.snapshot?.artifact.files.find(f => f.role === 'definition');
   if (!file) throw new Error('Dataset definition unavailable.');
@@ -55,21 +66,26 @@ export function renderDatasetFields(container: HTMLElement, context: EditorRunti
       type.value = field.type; type.disabled = !context.canEdit || field.key === 'id'; type.onchange = () => change('type', f => { f.type = type.value; }); typeLabel.append(type); row.append(typeLabel);
       const requiredLabel = el('label', 'Required'), required = el('input'); required.type = 'checkbox'; required.checked = !!field.required; required.setAttribute('aria-label', 'Required');
       required.disabled = !context.canEdit || field.key === 'id'; required.onchange = () => change('required', f => { f.required = required.checked; }); requiredLabel.append(required); row.append(requiredLabel);
-      const hasDefaultLabel = el('label', 'Use default value'), hasDefault = el('input'); hasDefault.type = 'checkbox'; hasDefault.checked = Object.hasOwn(field, 'default'); hasDefault.setAttribute('aria-label', 'Use default value'); hasDefault.disabled = !context.canEdit || field.key === 'id';
-      hasDefault.onchange = () => change('default', f => { if (!hasDefault.checked) delete f.default; else f.default = f.type === 'number' ? 0 : f.type === 'boolean' ? false : f.type === 'json' ? {} : f.type === 'date' ? new Date().toISOString() : ''; }); hasDefaultLabel.append(hasDefault); row.append(hasDefaultLabel);
-      if (hasDefault.checked) {
-        if (field.type === 'boolean') {
-          const label = el('label', 'Default value'), input = el('input'); input.type = 'checkbox'; input.checked = field.default === true; input.setAttribute('aria-label', 'Default value'); input.disabled = !context.canEdit;
-          input.onchange = () => change('default', f => { f.default = input.checked; }); label.append(input); row.append(label);
-        } else row.append(textControl('Default value', field.type === 'json' ? JSON.stringify(field.default) : String(field.default ?? ''), `${field.id}/default`, value => change('default', f => { f.default = field.type === 'number' ? (value === '' ? '' : Number(value)) : field.type === 'json' ? JSON.parse(value) : value; }), false, field.type === 'json'));
-        if (field.type === 'date') row.append(el('p', 'Use a UTC ISO date, for example 2026-01-01T00:00:00.000Z.'));
-        if (field.type === 'json') row.append(el('p', 'Enter a complete JSON value and leave the field to apply it. Invalid JSON is not committed.'));
+      if (field.type === 'boolean') {
+        const { label, select } = booleanDefault('Default value', 'No default', typeof field.default === 'boolean' ? field.default : undefined);
+        select.disabled = !context.canEdit;
+        select.dataset.editorFocus = `dataset/${field.id}/default`;
+        select.onchange = () => change('default', f => { if (!select.value) delete f.default; else f.default = select.value === 'true'; });
+        row.append(label);
+      } else {
+        const hasDefaultLabel = el('label', 'Use default value'), hasDefault = el('input'); hasDefault.type = 'checkbox'; hasDefault.checked = Object.hasOwn(field, 'default'); hasDefault.setAttribute('aria-label', 'Use default value'); hasDefault.disabled = !context.canEdit || field.key === 'id';
+        hasDefault.onchange = () => change('default', f => { if (!hasDefault.checked) delete f.default; else f.default = f.type === 'number' ? 0 : f.type === 'json' ? {} : f.type === 'date' ? new Date().toISOString() : ''; }); hasDefaultLabel.append(hasDefault); row.append(hasDefaultLabel);
+        if (hasDefault.checked) {
+          row.append(textControl('Default value', field.type === 'json' ? JSON.stringify(field.default) : String(field.default ?? ''), `${field.id}/default`, value => change('default', f => { f.default = field.type === 'number' ? (value === '' ? '' : Number(value)) : field.type === 'json' ? JSON.parse(value) : value; }), false, field.type === 'json'));
+          if (field.type === 'date') row.append(el('p', 'Use a UTC ISO date, for example 2026-01-01T00:00:00.000Z.'));
+          if (field.type === 'json') row.append(el('p', 'Enter a complete JSON value and leave the field to apply it. Invalid JSON is not committed.'));
+        }
       }
       row.append(button('Remove field', () => edit(context, `remove/${field.id}`, s => { s.fields = s.fields.filter(f => f.id !== field.id); }), !context.canEdit || field.key === 'id'));
       container.append(row);
     }
     container.append(button('Add field', () => edit(context, `add/${crypto.randomUUID()}`, s => { s.fields.push({ id: crypto.randomUUID(), key: `field${s.fields.length}`, type: 'string' }); }), !context.canEdit));
-    container.append(el('p', 'Field labels and relationships are unsupported by the registered V1 schema. Field names can change without replacing their IDs. Applying changes to an existing Dataset requires a separately reviewed migration.'));
+    container.append(el('p', 'Field labels and relationships are unsupported by the registered V1 schema. Field names can change without replacing their IDs. Use the migration preview to apply an existing optional Boolean field as required.'));
   };
   let live = true; scope.onCleanup(() => { live = false; });
   if (!state.capabilities) void datasetRequest<Capabilities>(context, 'capabilities').then(value => { state.capabilities = value; if (live) render(); }).catch(error => { if (live) container.append(el('p', error.message)); });
@@ -100,6 +116,64 @@ export function renderDatasetDevelopment(container: HTMLElement, context: Editor
       if (status.diagnostic) container.append(el('p', status.diagnostic));
     }
     else if (state.status) container.append(el('p', 'Source changed. Refresh development status to compare the saved revision with the applied Dataset.'));
+    if (snapshot && !snapshot.dirty && state.status?.sourceChecksum === snapshot.artifact.checksum && state.status.validated &&
+        state.status.diagnostic === 'DATASET_SOURCE_DIFFERS_FROM_APPLIED') {
+      const group = el('fieldset'); group.append(el('legend', 'Preview required Boolean field change'));
+      const savedPreview = state.migrationPreview?.sourceChecksum === snapshot.artifact.checksum ? state.migrationPreview.result : undefined;
+      const { label, select } = booleanDefault('Confirm saved default', 'Select Yes or No', savedPreview?.defaultValue);
+      const preview = button('Preview migration', () => {
+        if (!select.value) return;
+        const selectedDefault = select.value === 'true';
+        void context.perform(async () => {
+          state.migrationPreview = undefined;
+          state.message = undefined;
+          try {
+            const result = await datasetRequest<DatasetMigrationPreview>(context, 'migration/preview', { selectedDefault });
+            state.migrationPreview = { sourceChecksum: snapshot.artifact.checksum, result };
+          } catch (error) {
+            state.message = (error as Error).message;
+          }
+        }).catch(error => { state.message = error.message; render(); });
+      }, context.pending || !select.value);
+      const controls = el('div');
+      select.disabled = context.pending;
+      select.onchange = () => {
+        state.migrationPreview = undefined;
+        controls.replaceChildren();
+        preview.disabled = context.pending || !select.value;
+      };
+      group.append(label, preview, controls);
+      if (savedPreview) {
+        const result = savedPreview;
+        controls.append(el('p', `${result.fieldKey} · Version ${result.fromVersion} to ${result.toVersion} · Default ${result.defaultValue ? 'Yes' : 'No'}`),
+          el('p', `${result.missingCount} missing · ${result.invalidCount} invalid`));
+        if (result.invalidCount) controls.append(el('p', 'Correct invalid values in Records, then run preview again.'));
+        else {
+          const apply = (mode: 'require-clean' | 'fill-missing', fillApproved = false) => {
+            if (!confirm('Apply this required Boolean field in Development? Reconnect the Dataset when Apply finishes.')) return;
+            void context.perform(async () => {
+              state.migrationPreview = undefined;
+              try {
+                state.status = await datasetRequest<DatasetDevelopmentStatus>(context, 'migration/apply', {
+                  mode, fillApproved, confirmed: true, selectedDefault: result.defaultValue, previewToken: result.previewToken,
+                });
+                state.message = 'Version 2 applied. Connect Runtime to verify the applied Dataset.';
+              } catch (error) { state.message = (error as Error).message; }
+            }).catch(error => { state.message = error.message; render(); });
+          };
+          controls.append(button('Apply with clean records', () => apply('require-clean'), context.pending || result.missingCount > 0));
+          if (result.missingCount) {
+            controls.append(el('p', 'Correct missing values in Records and preview again, or approve filling them with the saved default.'));
+            const approve = el('input'); approve.type = 'checkbox'; approve.disabled = context.pending;
+            const label = el('label', ''); label.append(approve, ' Fill missing values with ' + (result.defaultValue ? 'Yes' : 'No'));
+            const fill = button('Apply and fill missing values', () => apply('fill-missing', approve.checked), true);
+            approve.onchange = () => { fill.disabled = context.pending || !approve.checked; };
+            controls.append(label, fill);
+          }
+        }
+      }
+      container.append(group);
+    }
     const action = (name: string, confirmed = false) => {
       if (name === 'connect' && state.status) state.status = { ...state.status, connection: 'connecting' };
       void context.perform(async () => { try { state.status = await datasetRequest<DatasetDevelopmentStatus>(context, name, name === 'status' ? undefined : { confirmed }); state.message = `${name} completed.`; }
@@ -107,7 +181,7 @@ export function renderDatasetDevelopment(container: HTMLElement, context: Editor
     };
     container.append(button('Refresh development status', () => action('status'), context.pending),
       button('Validate saved definition', () => action('validate'), context.pending || !!snapshot?.dirty),
-      button('Apply to Development…', () => { if (confirm('Publish and activate this saved Dataset in Development? This creates real development storage and does not grant runtime permissions. Existing schema migrations are unsupported.')) action('apply', true); }, context.pending || !!snapshot?.dirty),
+      button('Apply to Development…', () => { if (confirm('Publish and activate this saved Dataset in Development? This creates real development storage and does not grant runtime permissions.')) action('apply', true); }, context.pending || !!snapshot?.dirty || state.status?.diagnostic === 'DATASET_SOURCE_DIFFERS_FROM_APPLIED'),
       button('Connect Runtime…', () => { if (confirm('Connect this applied Dataset to this Application’s protected development host? Other connected Datasets remain available through their own protected hosts.')) action('connect', true); }, context.pending || !!snapshot?.dirty));
     container.append(el('p', 'Required values and defaults use the existing protected engine. Permission rules reference permanent Dataset and field IDs through I-AM. The creator receives no automatic runtime or security grant.'));
   };

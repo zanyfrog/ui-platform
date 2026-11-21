@@ -92,5 +92,5 @@ export function createBuilderDevelopmentHost(config: BuilderDevelopmentHostConfi
     if (['page', 'form', 'workflow', 'artifact', 'security-definition'].includes(ref.kind) && ref.parentId === applicationId) return { ref, parent: app, status: 'active' };
     return undefined;
   } }, datasetScopeResources);
-  return { ...host, close() { host.close(); registry.close(); notifications.length = 0; }, runtime, notifications };
+  return { ...host, async close() { await host.close(); registry.close(); notifications.length = 0; }, runtime, notifications };
 }

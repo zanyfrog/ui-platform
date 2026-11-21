@@ -1,4 +1,5 @@
 import { CliPairing } from './cli-pairing.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { SecurityAuthorizationEvaluator, type AccessRequest, type ResourceAuthority } from '@ui-platform/i-am/evaluator';
@@ -41,6 +42,12 @@ export class V1DevelopmentIdentity {
   private readonly sessions = new Map<string, Session>();
   private readonly cliPairing = new CliPairing<Session>(p => this.sessions.get(p.token) === p && !!p.userId && !!this.activeUser(p.userId));
   private readonly cliRequests = new WeakMap<IncomingMessage, { credential: string }>();
+  private readonly datasetRecoveryAuthority = new AsyncLocalStorage<{ active: boolean }>();
+  async withDatasetRecoveryAuthority<T>(action: () => Promise<T>): Promise<T> {
+    const scope = { active: true };
+    try { return await this.datasetRecoveryAuthority.run(scope, action); }
+    finally { scope.active = false; }
+  }
   bindCliRequest(request: IncomingMessage, forwarded: IncomingMessage) {
     this.boundary(request);
     if (request.headers.cookie || request.headers.origin || !request.headers.authorization?.startsWith('Bearer uip.')) throw new Error('CLI_UNAUTHENTICATED');
@@ -79,11 +86,13 @@ export class V1DevelopmentIdentity {
     const contexts = new WeakMap<object, { userId: string; revision: string; session?: Session }>();
     const attested = new WeakSet<AccessRequest>();
     const root: SecurityResourceRef = { authorityId: V1_AUTHORITY_ID, applicationId: null, kind: 'system', id: 'platform' };
+    const managementStamps = () => [this.store.revision(), options.applicationRegistry?.revision() ?? 'fixture'];
+    const stamp = (values: unknown[]) => `sha256:${createHash('sha256').update(JSON.stringify(values)).digest('hex')}`;
     const resources: ResourceAuthority = {
       revision: async () => {
-        const stamps = [this.store.revision(), options.applicationRegistry?.revision() ?? 'fixture'];
+        const stamps = managementStamps();
         if (options.datasetScopeResources) stamps.push(await options.datasetScopeResources.revision());
-        return `sha256:${createHash('sha256').update(JSON.stringify(stamps)).digest('hex')}`;
+        return stamp(stamps);
       },
       resolve: async ref => {
         if (ref.authorityId !== V1_AUTHORITY_ID) return undefined;
@@ -97,7 +106,7 @@ export class V1DevelopmentIdentity {
         return undefined;
       },
     };
-    this.evaluator = new SecurityAuthorizationEvaluator({
+    const dependencies: ConstructorParameters<typeof SecurityAuthorizationEvaluator>[0] = {
       policy: { read: async () => { const snapshot = this.store.snapshot(); return { revision: String(snapshot.revision), documents: snapshot.documents }; } },
       resources,
       facts: { revision: async () => 'v1-no-facts', resolve: async () => ({ present: false as const }) },
@@ -111,7 +120,11 @@ export class V1DevelopmentIdentity {
         assertRequest: async request => { if (!attested.has(request)) throw new Error('REQUEST_UNATTESTED'); },
       },
       freshnessMs: 1_000,
-    });
+    };
+    this.evaluator = new SecurityAuthorizationEvaluator(dependencies);
+    const recoveryEvaluator = new SecurityAuthorizationEvaluator({ ...dependencies, resources: {
+      ...resources, revision: async () => stamp(managementStamps()),
+    } });
     if (this.enabled && options.applicationRegistry) {
       const identity: AdministrationIdentityBoundary = {
         verify: async context => {
@@ -145,7 +158,10 @@ export class V1DevelopmentIdentity {
       try {
         const request: AccessRequest = { context, permissionId, resource, operationId: permissionId, fields: [] };
         attested.add(request);
-        return (await this.evaluator.authorize(request)).effect === 'allow';
+        const recoveryArtifact = this.datasetRecoveryAuthority.getStore()?.active && resource.kind === 'artifact' &&
+          (permissionId === 'ui.artifact.admin' || permissionId === 'ui.artifact.view');
+        const decision = recoveryArtifact ? await recoveryEvaluator.authorizeRecoveryArtifact(request) : await this.evaluator.authorize(request);
+        return decision.effect === 'allow';
       } finally { contexts.delete(context); }
     };
   }

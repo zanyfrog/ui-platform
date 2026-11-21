@@ -27,7 +27,7 @@
     "check:editor-contracts": "node scripts/check-editor-contracts.mjs",
     "check:editor-production": "npm run build && node scripts/check-editor-production.mjs",
     "predev:api": "npm run build --workspace @uib/platform-core && npm run build --workspace @ui-platform/artifacts && npm run build --workspace @ui-platform/visual-artifacts",
-    "dev:api": "tsx src/server/index.ts",
+    "dev:api": "tsx --tsconfig \"../UI Platform Data Services/tsconfig.development-runtime.json\" src/server/index.ts",
     "dev:form-reference": "tsx scripts/dev-form-reference.ts",
     "test:form-data": "npm run build && vitest run tests/form-data-integration.test.ts",
     "predev:automation-reference": "npm --prefix \"../UI Platform Data Services\" run build --workspace @ui-platform/dataset-operations",

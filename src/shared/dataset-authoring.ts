@@ -1,5 +1,15 @@
 /** The existing Dataset artifact contract, shared by source controls and service adapters. */
 export type { DatasetSchema as AuthoringDatasetSchema } from '@ui-platform/artifacts';
+export interface DatasetMigrationPreview {
+  fieldId: string;
+  fieldKey: string;
+  defaultValue: boolean;
+  fromVersion: number;
+  toVersion: number;
+  missingCount: number;
+  invalidCount: number;
+  previewToken: string;
+}
 export interface DatasetDevelopmentStatus {
   sourceChecksum: string; sourceValid: boolean; validated: boolean;
   publication?: { version: number; checksum: string };

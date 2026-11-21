@@ -16,7 +16,7 @@ type TestHost = { userId: string; applicationId: string; key: string; datasetId:
 export class FormSubmissionTesting {
   private readonly hosts = new Map<string, TestHost>();
   constructor(private readonly options: { root: string; datasetsRoot: string; policyStore: string; registry: DevelopmentApplicationRegistry; identity: V1DevelopmentIdentity; security: ArtifactEditorSecurity; origins: string[] }) {}
-  private async end(id: string) { const entry = this.hosts.get(id); if (!entry) return; this.hosts.delete(id); await new Promise<void>(resolve => entry.server.close(() => resolve())); entry.host.close(); }
+  private async end(id: string) { const entry = this.hosts.get(id); if (!entry) return; this.hosts.delete(id); await Promise.all([entry.host.close(), new Promise<void>(resolve => entry.server.close(() => resolve()))]); }
   async close() { await Promise.all([...this.hosts.keys()].map(id => this.end(id))); }
   async handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
     const url = new URL(req.url ?? '/', 'http://localhost'), match = /^\/api\/apps\/([^/]+)\/form-tests\/(start|end|([a-f0-9-]+)\/(queries|operations))$/.exec(url.pathname);
@@ -63,7 +63,7 @@ export class FormSubmissionTesting {
         await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); }); await assert();
         const hostUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
         this.hosts.set(testId, { userId, applicationId, key, datasetId: input.datasetId, formId: input.formId, server, host, config, hostUrl });
-      } catch (error) { server.close(); host.close(); throw error; }
+      } catch (error) { server.close(); await host.close(); throw error; }
       send(201, { testId, mode: 'isolated-development', datasetId: input.datasetId, storageIsolated: true, automation: 'empty-isolated-catalog' }); return true;
     } catch (error) { send(403, { code: 'FORM_TEST_DENIED', error: (error as Error).message }); return true; }
   }
