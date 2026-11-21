@@ -4,6 +4,7 @@ import { renderFormProofEditor, renderRouteProofEditor } from './proof-editors.j
 import { renderDatasetFields, renderDatasetDevelopment, renderDatasetRecords, renderDatasetRelationships, renderDatasetValidation, renderDatasetPermissions } from './dataset-editor.js';
 import { registerFormEditor } from './form-editor.js';
 import { renderFormPreview } from './form-preview.js';
+import { renderDatasetPromotion } from './dataset-promotion.js';
 
 /** Generic descriptor-section contributions. Specialized proof designers remain WP5. */
 export function createDefaultEditorPlugins() {
@@ -16,7 +17,8 @@ export function createDefaultEditorPlugins() {
     { id: 'permissions', label: 'Permissions', slot: 'tab' },
     { id: 'development', label: 'Development Apply/Connect', slot: 'tab', order: -2 },
     { id: 'records', label: 'Records', slot: 'tab', order: -1 },
-  ] }, { fields: renderDatasetFields, development: renderDatasetDevelopment, records: renderDatasetRecords, relationships: renderDatasetRelationships, validation: renderDatasetValidation, permissions: renderDatasetPermissions });
+    { id: 'promotion', label: 'Schema promotion', slot: 'tab' },
+  ] }, { fields: renderDatasetFields, development: renderDatasetDevelopment, records: renderDatasetRecords, relationships: renderDatasetRelationships, validation: renderDatasetValidation, permissions: renderDatasetPermissions, promotion: renderDatasetPromotion });
   for (const [id, label, section, artifactTypes] of [
     ['configuration', 'Configuration', 'configuration', ['form', 'route', 'routeGroup', 'trigger']],
     ['form-fields', 'Form fields', 'form-fields', ['form']],

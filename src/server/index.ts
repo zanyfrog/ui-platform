@@ -60,10 +60,14 @@ const developmentApplications = builderWp0Enabled ? new DevelopmentApplicationRe
 const datasetsRoot = path.join(runtimeDir, 'builder-datasets');
 const datasetScopeResources = developmentApplications && developmentDatasetResourceAuthority(datasetsRoot, developmentApplications);
 const v1PolicyStorePath = path.resolve(process.env.UI_PLATFORM_V1_POLICY_STORE ?? path.join(runtimeDir, 'iam-v1-development.sqlite'));
+const managedSessionLifetime = process.env.UI_PLATFORM_MANAGED_PROMOTION_CONFIG && process.env.UI_PLATFORM_MANAGED_SESSION_MS;
+if (managedSessionLifetime && (!/^\d+$/.test(managedSessionLifetime) || Number(managedSessionLifetime) < 500 ||
+    Number(managedSessionLifetime) > 8 * 60 * 60 * 1000)) throw new Error('MANAGED_PROMOTION_SESSION_LIFETIME_INVALID');
 const v1Identity = v1Enabled ? new V1DevelopmentIdentity({ enabled: true, environment: process.env.NODE_ENV ?? '',
   developmentRuntime: import.meta.url.endsWith('.ts'), policyStorePath: v1PolicyStorePath, applicationRegistry: developmentApplications,
   datasetScopeResources,
   deploymentId: process.env.UI_PLATFORM_DEVELOPMENT_DEPLOYMENT_ID,
+  sessionLifetimeMs: managedSessionLifetime ? Number(managedSessionLifetime) : undefined,
   origins: [port, Number(process.env.UI_PLATFORM_UI_PORT ?? 5174)].flatMap(value => [`http://localhost:${value}`, `http://127.0.0.1:${value}`]) }) : null;
 const developmentRuntime = developmentApplications && v1Identity ? new DevelopmentApplicationRuntime(process.env.UI_PLATFORM_BUILDER_HOSTS_FILE,
   v1PolicyStorePath, developmentApplications, v1Identity, [port, Number(process.env.UI_PLATFORM_UI_PORT ?? 5174)].flatMap(value => [`http://localhost:${value}`, `http://127.0.0.1:${value}`])) : undefined;
@@ -119,6 +123,38 @@ const datasetDevelopment = developmentApplications && developmentRuntime && v1Id
   identity: v1Identity, security: editorSecurity, registry: developmentApplications, runtime: developmentRuntime,
   workspace: key => editorWorkspace(appPath(key)),
 }) : undefined;
+const promotionFixture = process.env.UI_PLATFORM_DISPOSABLE_PROMOTION_FIXTURE;
+const managedPromotion = process.env.UI_PLATFORM_MANAGED_PROMOTION_CONFIG;
+if (promotionFixture && managedPromotion) throw new Error('PROMOTION_CONFIGURATION_AMBIGUOUS');
+const authenticatePromotion: import('./builder-promotion.js').AuthenticatePromotion | undefined =
+  (promotionFixture || managedPromotion) && developmentApplications && v1Identity && import.meta.url.endsWith('.ts')
+  ? async (req, key, locator) => {
+    const actorId = editorSecurity.workspacePrincipal(req, true).subjectId;
+    const appId = developmentApplications.byKey(key)?.applicationId;
+    const denied = () => Object.assign(new Error('PORTABLE_PROMOTION_DENIED'), { status: 403 });
+    if (!appId || await readApplicationOwnerId(key) !== appId || v1Identity.currentUser(req) !== actorId) throw denied();
+    const artifact = await editorSecurity.workspaceArtifact(req, key, locator);
+    if (artifact.manifest?.artifactType !== 'dataset') throw denied();
+    const datasetId = artifact.manifest.artifactId;
+    const workspace = editorWorkspace(appPath(key));
+    if ((await workspace.discover()).filter(item => item.artifactId === datasetId).length !== 1) throw denied();
+    const admission = v1Identity.captureAdmission(req, 'ui.artifact.view', {
+      authorityId: V1_AUTHORITY_ID, applicationId: appId, kind: 'artifact', id: datasetId, parentId: appId,
+    });
+    const assert = async () => {
+      if (editorSecurity.workspacePrincipal(req, true).subjectId !== actorId || v1Identity.currentUser(req) !== actorId ||
+          developmentApplications.byKey(key)?.applicationId !== appId || await readApplicationOwnerId(key) !== appId) throw denied();
+      await admission();
+      const current = await workspace.load(locator);
+      if (current.manifest?.artifactType !== 'dataset' || current.manifest.artifactId !== datasetId) throw denied();
+    };
+    await assert();
+    return { actorId, appId, datasetId, assert, expiresAt: v1Identity.sessionExpiresAt(req) };
+  } : undefined;
+if (managedPromotion && !authenticatePromotion) throw new Error('MANAGED_PROMOTION_REQUIRES_BUILDER_IDENTITY');
+const builderPromotion = !authenticatePromotion ? undefined : managedPromotion
+  ? await (await import('./managed-promotion.js')).loadManagedPromotion(managedPromotion, authenticatePromotion)
+  : await (await import('./builder-promotion.js')).loadBuilderPromotion(promotionFixture!, authenticatePromotion);
 const formTesting = developmentApplications && v1Identity ? new FormSubmissionTesting({ root: path.join(runtimeDir, 'form-submission-tests'), datasetsRoot: path.join(runtimeDir, 'builder-datasets'), policyStore: v1PolicyStorePath,
   registry: developmentApplications, identity: v1Identity, security: editorSecurity, origins: [port, Number(process.env.UI_PLATFORM_UI_PORT ?? 5174)].flatMap(value => [`http://localhost:${value}`, `http://127.0.0.1:${value}`]) }) : undefined;
 function editorWorkspace(root: string) {
@@ -259,6 +295,7 @@ const server = http.createServer(async (req, res) => {
     if (await applicationData(req, res)) return;
     if (await editorSecurity.handle(req, res)) return;
     if (await platformSettings(req, res)) return;
+    if (builderPromotion && await builderPromotion(req, res)) return;
     if (datasetDevelopment && await datasetDevelopment.handle(req, res)) return;
     if (formTesting && await formTesting.handle(req, res)) return;
     if (builderWorkspace && await builderWorkspace(req, res)) return;

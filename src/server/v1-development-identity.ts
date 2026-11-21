@@ -324,6 +324,8 @@ export class V1DevelopmentIdentity {
     if (!session || !userId) return false;
     return this.authorizeUser(userId, session.revision, permissionId, resource);
   }
+  sessionExpiresAt(req: IncomingMessage) { return this.session(req)?.expires; }
+
   captureAdmission(req: IncomingMessage, permissionId: string, resource: SecurityResourceRef): () => Promise<void> {
     const session = this.session(req), userId = this.currentUser(req), revision = session?.revision, scope = structuredClone(resource);
     const assert = () => { this.boundary(req); if (!session || !userId || this.session(req) !== session || session.revision !== revision || this.currentUser(req) !== userId) throw new Error('V1_ORIGINAL_AUTHORITY_REVOKED'); };
