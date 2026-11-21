@@ -61,7 +61,8 @@ const sha = (value: unknown) => 'sha256:' + createHash('sha256').update(canonica
 const trustedUiServerKey = 'fixture-server-only-key-' + randomUUID();
 type Environment = 'development' | 'uat' | 'qa' | 'stage';
 
-async function setup(base: string, managed?: Record<Environment, { endpoint: string; transportKey: string; approvalKey: string; revision: string }>, builderEndpoint?: string) {
+async function setup(base: string, managed?: Record<Environment, { endpoint: string; transportKey: string; approvalKey: string; revision: string }>,
+  builderEndpoint?: string, compiled = false) {
   const origins: { publicationId: string; environmentId: Environment; appId: string; datasetId: string }[] = [];
   const policy = (environmentId: Environment): PortableSchemaPolicy => ({ environmentId, authorize: () => true,
     verifyOrigin: claim => origins.some(origin => origin.publicationId === claim.publicationId && origin.environmentId === claim.originEnvironmentId) });
@@ -98,19 +99,21 @@ async function setup(base: string, managed?: Record<Environment, { endpoint: str
   async function environment(environmentId: Environment, generation: number, missing: boolean) {
     const dir = path.join(base, environmentId, appId, datasetId), initialRoot = path.join(dir, 'initial');
     const staging = new SchemaManager(initialRoot), staged = staging.portablePublications(policy(environmentId));
-    await staged.import(ref, datasetId, 'uat', await author.export(ref, datasetId, initial.publicationId, environmentId));
-    const files = staging.schemaVersionFiles(ref, 1);
+    const appliedTarget = compiled && environmentId === 'uat';
+    const publication = appliedTarget ? target : initial, schema = appliedTarget ? after : before, version = appliedTarget ? 2 : 1;
+    await staged.import(ref, datasetId, 'uat', await author.export(ref, datasetId, publication.publicationId, environmentId));
+    const files = staging.schemaVersionFiles(ref, version);
     await mkdir(path.dirname(files.definition), { recursive: true });
-    await writeFile(files.definition, canonicalDescriptor(before));
+    await writeFile(files.definition, canonicalDescriptor(schema));
     await writeFile(files.metadata, canonicalDescriptor({ ref: { definitionType: 'dataset-schema', appId, key: ref.dataset, definitionId: appId + ':' + ref.dataset },
-      version: 1, status: 'active', checksum: initial.manifest.schemaChecksum, checksumFormat: 'canonical-json-v1',
-      publishedAt: new Date().toISOString(), portablePublicationId: initial.publicationId }));
+      version, status: 'active', checksum: publication.manifest.schemaChecksum, checksumFormat: 'canonical-json-v1',
+      publishedAt: new Date().toISOString(), portablePublicationId: publication.publicationId }));
     const root = path.join(dir, 'dataset'), deploymentFile = path.join(dir, 'host.json');
     const pin: ActivationPin = { environmentId, appId, datasetId, reference: ref,
-      publication: { definitionType: 'dataset-schema', definitionFormatVersion: 1, version: 1, checksumFormat: 'canonical-json-v1',
-        checksum: initial.manifest.schemaChecksum, portable: { publicationId: initial.publicationId, generation } } };
+      publication: { definitionType: 'dataset-schema', definitionFormatVersion: 1, version, checksumFormat: 'canonical-json-v1',
+        checksum: publication.manifest.schemaChecksum, portable: { publicationId: publication.publicationId, generation } } };
     const boot = await bootstrapDevelopmentDataset({ owner, authorityId, systemResourceId: 'platform', applicationKey, root,
-      schema: before, registration: await prepareDevelopmentDataset(appId, before), staged: { pin, publications: initialRoot,
+      schema, registration: await prepareDevelopmentDataset(appId, schema), staged: { pin, publications: initialRoot,
         async verifyPortablePin(value) { return staged.verifyStored(value.reference, value.datasetId, value.publication.portable!.publicationId); } } });
     const applied = new SchemaManager(boot.paths.schemaPublications).portablePublications(policy(environmentId));
     const beforeImport = canonicalDescriptor(pin);
@@ -137,15 +140,16 @@ async function setup(base: string, managed?: Record<Environment, { endpoint: str
     });
     await insert([{ id: 'yes', active: true }, { id: 'no', active: false },
       ...(missing ? [{ id: 'absent' }, { id: 'null', active: null }] : [])]);
-    async function protectedRows() {
+    async function protectedRequest(insert?: { id: string }) {
       const selected = await deployment(), host = createSecuredDevelopmentHost(selected);
       const policy = new SecurityDefinitionStore(selected.paths.policyStore);
       try {
         const authorization = 'Bearer ' + issueDevelopmentActorAssertion(trustedUiServerKey, { userId,
           applicationId: appId, authorityId, policyDigest: 'sha256:' + createHash('sha256').update(JSON.stringify(policy.snapshot().documents)).digest('hex') });
         return await new Promise<unknown>((resolve, reject) => {
-          const req = Object.assign(Readable.from([JSON.stringify({ datasetId, select: ['id', 'active'] })]), {
-            method: 'POST', url: '/queries', headers: { authorization }, socket: new Socket(),
+          const body = insert ? { datasetId, operation: 'insert', records: [insert] } : { datasetId, select: ['id', 'active'] };
+          const req = Object.assign(Readable.from([JSON.stringify(body)]), {
+            method: 'POST', url: insert ? '/operations' : '/queries', headers: { authorization }, socket: new Socket(),
           });
           const res = { status: 0, writeHead(status: number) { this.status = status; return this; },
             end(value: string) {
@@ -157,14 +161,26 @@ async function setup(base: string, managed?: Record<Environment, { endpoint: str
         });
       } finally { policy.close(); await host.close(); }
     }
-    return { recordFile, deployment, insert, protectedRows, policyStore, dir };
+    const sibling = { ...boot.registration, reference: { ...ref, dataset: 'linked' }, fields: [
+      { name: 'id', type: 'string' as const, required: true }, { name: 'tour', type: 'string' as const, required: true },
+    ] };
+    orm.register(sibling);
+    const siblingFence = orm.configureDatasetRuntime(sibling.reference, '1:linked');
+    await siblingFence.run(async () => {
+      const tx = await orm.beginTransaction();
+      await orm.insert(sibling.reference, [{ id: 'linked-tour', tour: 'yes' }], tx);
+      await tx.commit();
+    });
+    const siblingRows = () => siblingFence.run(() => orm.query({ resource: sibling.reference }));
+    return { recordFile, deployment, insert, protectedRows: () => protectedRequest(),
+      protectedInsert: (id: string) => protectedRequest({ id }), policyStore, dir, siblingRows };
   }
 
   const stage = await environment('stage', 90, true), qa = await environment('qa', 500, false);
   const specFile = path.join(base, 'promotion.json');
   if (managed) {
-    await environment('development', 15, false);
-    await environment('uat', 70, false);
+    const development = await environment('development', 15, false);
+    const uat = await environment('uat', compiled ? 71 : 70, false);
     const configFile = path.join(base, 'managed-promotion.json');
     const offers = [{ publicationId: target.publicationId, sourceEnvironmentId: 'uat' }];
     const common = { appId, applicationKey, datasetId, offers };
@@ -179,7 +195,7 @@ async function setup(base: string, managed?: Record<Environment, { endpoint: str
       { ...common, environmentId: 'stage', grants },
       { ...common, environmentId: 'qa', grants },
     ] }));
-    return { managed: true as const, configFile, stage, qa, initial, target, schema: before };
+    return { managed: true as const, configFile, stage, qa, development, uat, initial, target, schema: before };
   }
   await writeFile(specFile, JSON.stringify({ format: 'builder-disposable-promotion-v1', origins,
     targets: ['stage', 'qa'].map(environmentId => ({ environmentId, appId, applicationKey, datasetId,
@@ -381,12 +397,22 @@ async function freePort() {
 }
 
 test('Managed promotion survives real Builder sign-in, HTTP worker restarts and interrupted decisions', { timeout: 225_000 }, async t => {
+  const compiled = process.env.UI_PLATFORM_TEST_COMPILED_PROMOTION === '1';
   const root = await mkdtemp(path.join(await realpath(tmpdir()), 'builder-promotion-'));
   const children = new Set<ChildProcess>();
   let browser: { close(): Promise<void> } | undefined;
   async function stop(child: ChildProcess) {
     if (child.exitCode !== null || child.signalCode !== null) return;
-    const exited = once(child, 'exit'); child.kill(); await exited;
+    const exited = once(child, 'exit');
+    child.kill();
+    await exited;
+  }
+  async function gracefulStop(child: ChildProcess) {
+    const exited = once(child, 'exit');
+    child.send('shutdown');
+    const timeout = setTimeout(() => child.kill(), 10_000);
+    try { assert.deepEqual(await exited, [0, null]); }
+    finally { clearTimeout(timeout); }
   }
   t.after(async () => {
     await browser?.close();
@@ -398,7 +424,7 @@ test('Managed promotion survives real Builder sign-in, HTTP worker restarts and 
     revision: 'restored-test-1',
   }]))) as Record<Environment, { endpoint: string; transportKey: string; approvalKey: string; revision: string }>;
   const builderPort = await freePort(), origin = 'http://127.0.0.1:' + builderPort;
-  const fixture = await setup(root, connections, origin);
+  const fixture = await setup(root, connections, origin, compiled);
   if (!fixture.managed) throw new Error('Expected managed fixture');
   const { configFile, target, initial, stage, qa } = fixture;
   const apps = path.join(root, 'apps'), runtime = path.join(root, 'runtime'), policyFile = path.join(root, 'builder-policy.sqlite');
@@ -437,9 +463,20 @@ test('Managed promotion survives real Builder sign-in, HTTP worker restarts and 
     assert.equal(security.activate(candidate.id, candidate.checksum, userId).status, 'activated');
   } finally { policy.close(); }
 
-  async function launch(args: string[], marker: string, env: Record<string, string> = {}) {
-    const child = spawn(process.execPath, ['--import', 'tsx', ...args], {
-      windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_ENV: 'development', ...env },
+  async function launch(args: string[], marker: string, env: Record<string, string> = {}, lifecycle = false) {
+    const childEnv = { ...process.env, NODE_ENV: 'development', ...env };
+    if (compiled) {
+      delete childEnv.TSX_TSCONFIG_PATH;
+      delete childEnv.NODE_OPTIONS;
+      delete childEnv.NODE_PATH;
+    }
+    // Forward a test-only process message to the actual signal handler. On Windows child.kill() terminates immediately.
+    const launchArgs = lifecycle ? ['--input-type=module', '-e',
+      "process.on('message', message => { if (message === 'shutdown') { process.disconnect(); process.emit('SIGTERM'); } }); " +
+      "await import('./' + process.argv[1]);", ...args] : compiled ? args : ['--import', 'tsx', ...args];
+    if (lifecycle) launchArgs.splice(3, 0, '--');
+    const child = spawn(process.execPath, launchArgs, {
+      windowsHide: true, stdio: lifecycle ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'], env: childEnv,
     });
     children.add(child);
     let output = '';
@@ -454,7 +491,7 @@ test('Managed promotion survives real Builder sign-in, HTTP worker restarts and 
   }
   const pauseMarker = path.join(root, 'pause-before-commit'), releaseMarker = path.join(root, 'release-commit');
   function startTarget(id: Environment, checkpoint?: 'before-commit' | 'commit' | 'pause') {
-    if (!checkpoint) return launch(['scripts/managed-promotion-target.ts', configFile, id], 'Managed schema promotion target ready');
+    if (!checkpoint) return launch([compiled ? 'dist-server/server/managed-promotion-target.js' : 'scripts/managed-promotion-target.ts', configFile, id], 'Managed schema promotion target ready');
     const atBoundary = checkpoint === 'pause'
       ? 'if (stage === "before-commit") { await writeFile(' + JSON.stringify(pauseMarker) + ', "ready"); ' +
         'for (let i = 0; i < 100; i++) { if (await access(' + JSON.stringify(releaseMarker) + ').then(() => true, () => false)) return; ' +
@@ -462,21 +499,23 @@ test('Managed promotion survives real Builder sign-in, HTTP worker restarts and 
       : 'if (stage === ' + JSON.stringify(checkpoint) + ') process.exit(23);';
     const script = [
       "import { access, writeFile } from 'node:fs/promises';",
-      "import { createManagedPromotionTarget } from './src/server/managed-promotion.ts';",
+      compiled ? "import { createManagedPromotionTarget } from './dist-server/server/managed-promotion.js';" :
+        "import { createManagedPromotionTarget } from './src/server/managed-promotion.ts';",
       'const target = await createManagedPromotionTarget(' + JSON.stringify(configFile) + ', ' + JSON.stringify(id) +
         ', { async checkpoint(stage) { ' + atBoundary + ' } });',
       "target.server.listen(target.port, '127.0.0.1', () => console.log('Ready for crash test'));",
     ].join('\n');
     return launch(['--input-type=module', '-e', script], 'Ready for crash test');
   }
-  function startBuilder(sessionMs?: number) {
-    return launch(['src/server/index.ts'], 'UI Platform API listening', {
-      UI_PLATFORM_V1_DEVELOPMENT_IDENTITY: '1', UI_PLATFORM_BUILDER_WP0: '1', UI_PLATFORM_MANAGED_PROMOTION_CONFIG: configFile,
+  function startBuilder(sessionMs?: number, lifecycle = false) {
+    return launch([compiled ? 'dist-server/server/index.js' : 'src/server/index.ts'], 'UI Platform API listening', {
+      UI_PLATFORM_V1_DEVELOPMENT_IDENTITY: '1', UI_PLATFORM_BUILDER_WP0: compiled ? '' : '1',
+      UI_PLATFORM_COMPILED_PROMOTION_REHEARSAL: compiled ? '1' : '', UI_PLATFORM_MANAGED_PROMOTION_CONFIG: configFile,
       UI_PLATFORM_DISPOSABLE_PROMOTION_FIXTURE: '', UI_PLATFORM_MANAGED_SESSION_MS: sessionMs?.toString() ?? '',
       UI_PLATFORM_V1_POLICY_STORE: policyFile, UI_APPS_DIR: apps, UI_RUNTIME_DIR: runtime,
       UI_PLATFORM_BUILDER_HOSTS_FILE: path.join(root, 'unused-builder-hosts.json'),
       UI_PLATFORM_API_PORT: String(builderPort), UI_PLATFORM_UI_PORT: String(builderPort), npm_config_offline: 'true',
-    });
+    }, lifecycle);
   }
   const [, , firstQa, firstStage] = await Promise.all((['development', 'uat', 'qa', 'stage'] as const).map(id => startTarget(id)));
   let qaWorker = firstQa!, stageWorker = firstStage!, builder = await startBuilder();
@@ -534,8 +573,17 @@ test('Managed promotion survives real Builder sign-in, HTTP worker restarts and 
   assert.equal((await operator.post('plan', { ...offer('qa'), endpoint: connections.stage.endpoint })).status, 400);
   assert.equal((await fetch(connections.qa.endpoint + '/internal/managed-schema-promotion/v1', { method: 'POST', body: '{}' })).status, 403);
   assert.equal((await operator.post('plan', offer('qa'))).body.plan.status, 'blocked');
+  if (compiled) {
+    const request = await fetch(origin + prefix + 'plan', { method: 'POST',
+      headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify({ locator: 'datasets/tours', ...offer('qa') }) });
+    assert.ok([401, 403].includes(request.status));
+    for (const route of ['/api/apps/travel/datasets', '/api/cli/pair', '/api/platform/settings']) {
+      const response = await fetch(origin + route, { method: 'PUT' });
+      assert.equal((await response.json()).code, 'COMPILED_PROMOTION_ROUTE_UNAVAILABLE');
+    }
+  }
 
-  const bundled = await build({ stdin: { resolveDir: process.cwd(), contents: `
+  const bundled = compiled ? undefined : await build({ stdin: { resolveDir: process.cwd(), contents: `
     import { mountDevelopmentIdentity } from './src/client/artifact-editor/identity-selector.ts';
     import { createEditorSessionBinding, retainDevelopmentWorkspaceSession } from './src/client/artifact-editor/session.ts';
     import { renderDatasetPromotion } from './src/client/artifact-editor/dataset-promotion.ts';
@@ -547,24 +595,32 @@ test('Managed promotion survives real Builder sign-in, HTTP worker restarts and 
       renderDatasetPromotion(document.querySelector('main'), { applicationKey: 'travel', snapshot: { artifact: dataset } }, { onCleanup() {} });
     });
   ` }, bundle: true, write: false });
-  const { chromium } = createRequire(new URL('../../ui-base/package.json', import.meta.url))('playwright');
+  const { chromium } = createRequire(process.env.UI_PLATFORM_TEST_PLAYWRIGHT_FROM ??
+    new URL('../../ui-base/package.json', import.meta.url))('playwright');
   const chrome = await chromium.launch({ executablePath: process.env.UI_BASE_CHROMIUM_PATH });
   browser = chrome;
   const page = await chrome.newPage();
   page.setDefaultTimeout(15_000);
-  await page.route(origin + '/', (route: any) => route.fulfill({ contentType: 'text/html', body: '<header></header><button id="open">Open promotion</button><main></main>' }));
+  if (!compiled) await page.route(origin + '/', (route: any) => route.fulfill({ contentType: 'text/html',
+    body: '<header></header><button id="open">Open promotion</button><main></main>' }));
   async function openPanel(email = developmentUsers[0].email) {
     await page.context().clearCookies();
-    await page.goto(origin);
-    await page.addScriptTag({ content: bundled.outputFiles[0]!.text });
+    await page.goto(origin + (compiled ? '/promotion-rehearsal.html' : ''));
+    if (bundled) await page.addScriptTag({ content: bundled.outputFiles[0]!.text });
     const response = page.waitForResponse(async (r: any) => r.url().endsWith(editorPath) && r.request().method() === 'GET' && r.ok() &&
       (await r.json()).principal?.subjectId === userId);
     await page.getByLabel('Development identity', { exact: true }).selectOption(email);
     await response;
-    const artifacts = page.waitForResponse((r: any) => r.url().endsWith('/api/apps/travel/artifacts'));
-    await page.getByRole('button', { name: 'Open promotion' }).click();
-    const listed = await artifacts;
-    assert.equal(listed.status(), 200, await listed.text());
+    if (compiled) {
+      await page.getByLabel('Application', { exact: true }).selectOption(applicationKey);
+      await page.getByRole('button', { name: /^Tours(?: \(read-only\))?$/ }).click();
+      await page.locator('uib-tab').filter({ hasText: /^Schema promotion$/ }).click();
+    } else {
+      const artifacts = page.waitForResponse((r: any) => r.url().endsWith('/api/apps/travel/artifacts'));
+      await page.getByRole('button', { name: 'Open promotion' }).click();
+      const listed = await artifacts;
+      assert.equal(listed.status(), 200, await listed.text());
+    }
     await page.getByRole('button', { name: 'Load available publications' }).click();
     await page.getByLabel('Source environment').selectOption('uat');
     await page.getByLabel('Published schema').selectOption(target.publicationId);
@@ -679,12 +735,42 @@ test('Managed promotion survives real Builder sign-in, HTTP worker restarts and 
     assert.equal((await operator.post('status', targetOnly('qa'))).body.readiness, 'verified');
     assert.equal((await qa.deployment()).pin.publication.portable?.generation, boundary === 'commit' ? 501 : 500);
   }
+  if (compiled) {
+    const expectedRows = [{ id: 'linked-tour', tour: 'yes' }];
+    for (const targetEnvironment of [fixture.development, fixture.uat, stage, qa]) {
+      assert.deepEqual(await targetEnvironment.siblingRows(), expectedRows);
+      assert.deepEqual((await targetEnvironment.deployment()).pin.reference, ref);
+    }
+    for (const targetEnvironment of [fixture.uat, stage, qa]) {
+      const publication = (await targetEnvironment.deployment()).pin.publication;
+      assert.equal(publication.portable?.publicationId, target.publicationId);
+      assert.equal(publication.checksum, target.manifest.schemaChecksum);
+    }
+    assert.equal((await fixture.development.deployment()).pin.publication.portable?.generation, 15);
+    assert.equal((await fixture.uat.deployment()).pin.publication.portable?.generation, 71);
+    console.info('Verified publication ' + target.publicationId + ', checksum ' + target.manifest.schemaChecksum +
+      ', generations Dev=15 UAT=71 Stage=91 QA=501');
+  }
   const finalQa = await operator.post('status', targetOnly('qa'));
   assert.equal(finalQa.body.history.length, 1);
   assert.equal(finalQa.body.history[0].publication.publicationId, target.publicationId);
   assert.deepEqual(await qa.protectedRows(), [{ id: 'yes', active: true }, { id: 'no', active: false }, { id: 'concurrent', active: true }]);
-  await stop(builder); builder = await startBuilder(1500);
+  if (compiled) {
+    const insert = await qa.protectedInsert('verified-default');
+    assert.equal((insert as { success?: boolean }).success, true);
+    assert.ok((await qa.protectedRows() as Array<{ id: string; active: boolean }>)
+      .some(row => row.id === 'verified-default' && row.active === false));
+  }
+  await stop(builder); builder = await startBuilder(1500, compiled);
   const short = await login(0);
   await new Promise(resolve => setTimeout(resolve, 1600));
   assert.ok([401, 403].includes((await short.post('status', targetOnly('qa'))).status));
+  if (compiled) {
+    await gracefulStop(builder);
+    builder = await startBuilder();
+    const restarted = await login(0);
+    const verified = await restarted.post('status', targetOnly('qa'));
+    assert.equal(verified.body.readiness, 'verified');
+    assert.equal(verified.body.history[0].publication.publicationId, target.publicationId);
+  }
 });

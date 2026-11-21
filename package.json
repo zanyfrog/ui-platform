@@ -18,6 +18,8 @@
     "build": "npm run build --workspace @uib/platform-core && npm run build --workspace @ui-platform/artifacts && npm run build --workspace @ui-platform/visual-artifacts && vite build && tsc -p tsconfig.server.json",
     "checkin": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-in.ps1",
     "start": "node dist-server/server/index.js",
+    "start:promotion-target": "node dist-server/server/managed-promotion-target.js",
+    "build:promotion-rehearsal": "npm run build --workspace @uib/platform-core && npm run build --workspace @ui-platform/artifacts && npm run build --workspace @ui-platform/visual-artifacts && vite build --config vite.promotion-rehearsal.config.ts && tsc -p tsconfig.server.promotion-rehearsal.json",
     "typecheck": "npm run build --workspace @ui-platform/visual-artifacts && tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json && tsc --noEmit -p packages/platform-core/tsconfig.json && npm run typecheck --workspace @ui-platform/artifacts",
     "preuib": "npm run build --workspace @ui-platform/artifacts",
     "uib": "node packages/artifacts/dist/cli.js",

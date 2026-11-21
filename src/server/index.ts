@@ -55,21 +55,30 @@ import { developmentDatasetResourceAuthority } from './development-dataset-resou
 const port = Number(process.env.UI_PLATFORM_API_PORT ?? 4090);
 const builderWp0Enabled = process.env.UI_PLATFORM_BUILDER_WP0 === '1';
 const v1Enabled = process.env.UI_PLATFORM_V1_DEVELOPMENT_IDENTITY === '1';
-if (builderWp0Enabled && (!v1Enabled || process.env.NODE_ENV !== 'development' || !import.meta.url.endsWith('.ts'))) throw new Error('BUILDER_WP0_DEVELOPMENT_ONLY');
-const developmentApplications = builderWp0Enabled ? new DevelopmentApplicationRegistry(path.join(runtimeDir, 'development-applications.sqlite'), appsDir) : undefined;
+const sourceRuntime = import.meta.url.endsWith('.ts');
+if (builderWp0Enabled && (!v1Enabled || process.env.NODE_ENV !== 'development' || !sourceRuntime)) throw new Error('BUILDER_WP0_DEVELOPMENT_ONLY');
+const managedPromotion = process.env.UI_PLATFORM_MANAGED_PROMOTION_CONFIG;
+const promotionFixture = process.env.UI_PLATFORM_DISPOSABLE_PROMOTION_FIXTURE;
+if (promotionFixture && managedPromotion) throw new Error('PROMOTION_CONFIGURATION_AMBIGUOUS');
+const v1PolicyStorePath = path.resolve(process.env.UI_PLATFORM_V1_POLICY_STORE ?? path.join(runtimeDir, 'iam-v1-development.sqlite'));
+const compiledOptIn = process.env.UI_PLATFORM_COMPILED_PROMOTION_REHEARSAL === '1';
+if (compiledOptIn && (sourceRuntime || !v1Enabled || !managedPromotion || process.env.NODE_ENV !== 'development' ||
+    process.env.UI_PLATFORM_WP5_APPLICATION_DATA === '1')) throw new Error('COMPILED_PROMOTION_REHEARSAL_INVALID');
+const rehearsal = compiledOptIn ? await (await import('./compiled-promotion-mode.js')).prepareCompiledPromotionRehearsal(
+  managedPromotion!, port, { apps: appsDir, runtime: runtimeDir, policy: v1PolicyStorePath, assets: path.join(platformRoot, 'dist') }) : undefined;
+const developmentApplications = builderWp0Enabled || rehearsal ? new DevelopmentApplicationRegistry(path.join(runtimeDir, 'development-applications.sqlite'), appsDir) : undefined;
 const datasetsRoot = path.join(runtimeDir, 'builder-datasets');
 const datasetScopeResources = developmentApplications && developmentDatasetResourceAuthority(datasetsRoot, developmentApplications);
-const v1PolicyStorePath = path.resolve(process.env.UI_PLATFORM_V1_POLICY_STORE ?? path.join(runtimeDir, 'iam-v1-development.sqlite'));
 const managedSessionLifetime = process.env.UI_PLATFORM_MANAGED_PROMOTION_CONFIG && process.env.UI_PLATFORM_MANAGED_SESSION_MS;
 if (managedSessionLifetime && (!/^\d+$/.test(managedSessionLifetime) || Number(managedSessionLifetime) < 500 ||
     Number(managedSessionLifetime) > 8 * 60 * 60 * 1000)) throw new Error('MANAGED_PROMOTION_SESSION_LIFETIME_INVALID');
 const v1Identity = v1Enabled ? new V1DevelopmentIdentity({ enabled: true, environment: process.env.NODE_ENV ?? '',
-  developmentRuntime: import.meta.url.endsWith('.ts'), policyStorePath: v1PolicyStorePath, applicationRegistry: developmentApplications,
+  developmentRuntime: sourceRuntime || !!rehearsal, policyStorePath: v1PolicyStorePath, applicationRegistry: developmentApplications,
   datasetScopeResources,
   deploymentId: process.env.UI_PLATFORM_DEVELOPMENT_DEPLOYMENT_ID,
   sessionLifetimeMs: managedSessionLifetime ? Number(managedSessionLifetime) : undefined,
   origins: [port, Number(process.env.UI_PLATFORM_UI_PORT ?? 5174)].flatMap(value => [`http://localhost:${value}`, `http://127.0.0.1:${value}`]) }) : null;
-const developmentRuntime = developmentApplications && v1Identity ? new DevelopmentApplicationRuntime(process.env.UI_PLATFORM_BUILDER_HOSTS_FILE,
+const developmentRuntime = developmentApplications && v1Identity && !rehearsal ? new DevelopmentApplicationRuntime(process.env.UI_PLATFORM_BUILDER_HOSTS_FILE,
   v1PolicyStorePath, developmentApplications, v1Identity, [port, Number(process.env.UI_PLATFORM_UI_PORT ?? 5174)].flatMap(value => [`http://localhost:${value}`, `http://127.0.0.1:${value}`])) : undefined;
 if (developmentRuntime) v1Identity!.setRuntimeReadiness((applicationId, req) => developmentRuntime.readiness(applicationId, req));
 if (v1Identity) await ensureV1DevelopmentApplication(appsDir);
@@ -91,7 +100,7 @@ const wp1Service = wp1Store && wp1Module ? new wp1Module.SecurityDefinitionServi
 const editorSecurity = new ArtifactEditorSecurity({
   ...editorSettings,
   environment: process.env.NODE_ENV ?? '',
-  developmentRuntime: import.meta.url.endsWith('.ts'),
+  developmentRuntime: sourceRuntime || !!rehearsal,
   origins: [port, Number(process.env.UI_PLATFORM_UI_PORT ?? 5174)].flatMap(value => [`http://localhost:${value}`, `http://127.0.0.1:${value}`]),
   workspace: async key => { await getApp(key); return editorWorkspace(appPath(key)); },
   securityDefinitions: v1Identity ? undefined : wp1Service ?? undefined,
@@ -116,18 +125,15 @@ const platformSettings = platformSettingsHandler(new PlatformSettingsAuthority(r
     } };
   },
 });
-const builderWorkspace = v1Identity ? createBuilderWorkspaceHandler(v1Identity, editorSecurity) : undefined;
+const builderWorkspace = v1Identity ? createBuilderWorkspaceHandler(v1Identity, editorSecurity, !!rehearsal) : undefined;
 const datasetDevelopment = developmentApplications && developmentRuntime && v1Identity ? new DatasetDevelopment({
   root: datasetsRoot, policyStore: v1PolicyStorePath, datasetScopeResources,
   registryFile: path.join(runtimeDir, 'development-applications.sqlite'), applicationsRoot: appsDir,
   identity: v1Identity, security: editorSecurity, registry: developmentApplications, runtime: developmentRuntime,
   workspace: key => editorWorkspace(appPath(key)),
 }) : undefined;
-const promotionFixture = process.env.UI_PLATFORM_DISPOSABLE_PROMOTION_FIXTURE;
-const managedPromotion = process.env.UI_PLATFORM_MANAGED_PROMOTION_CONFIG;
-if (promotionFixture && managedPromotion) throw new Error('PROMOTION_CONFIGURATION_AMBIGUOUS');
 const authenticatePromotion: import('./builder-promotion.js').AuthenticatePromotion | undefined =
-  (promotionFixture || managedPromotion) && developmentApplications && v1Identity && import.meta.url.endsWith('.ts')
+  (promotionFixture || managedPromotion) && developmentApplications && v1Identity && (sourceRuntime || rehearsal)
   ? async (req, key, locator) => {
     const actorId = editorSecurity.workspacePrincipal(req, true).subjectId;
     const appId = developmentApplications.byKey(key)?.applicationId;
@@ -152,10 +158,10 @@ const authenticatePromotion: import('./builder-promotion.js').AuthenticatePromot
     return { actorId, appId, datasetId, assert, expiresAt: v1Identity.sessionExpiresAt(req) };
   } : undefined;
 if (managedPromotion && !authenticatePromotion) throw new Error('MANAGED_PROMOTION_REQUIRES_BUILDER_IDENTITY');
-const builderPromotion = !authenticatePromotion ? undefined : managedPromotion
+const builderPromotion = !authenticatePromotion ? undefined : rehearsal ? await rehearsal.load(authenticatePromotion) : managedPromotion
   ? await (await import('./managed-promotion.js')).loadManagedPromotion(managedPromotion, authenticatePromotion)
   : await (await import('./builder-promotion.js')).loadBuilderPromotion(promotionFixture!, authenticatePromotion);
-const formTesting = developmentApplications && v1Identity ? new FormSubmissionTesting({ root: path.join(runtimeDir, 'form-submission-tests'), datasetsRoot: path.join(runtimeDir, 'builder-datasets'), policyStore: v1PolicyStorePath,
+const formTesting = developmentApplications && v1Identity && !rehearsal ? new FormSubmissionTesting({ root: path.join(runtimeDir, 'form-submission-tests'), datasetsRoot: path.join(runtimeDir, 'builder-datasets'), policyStore: v1PolicyStorePath,
   registry: developmentApplications, identity: v1Identity, security: editorSecurity, origins: [port, Number(process.env.UI_PLATFORM_UI_PORT ?? 5174)].flatMap(value => [`http://localhost:${value}`, `http://127.0.0.1:${value}`]) }) : undefined;
 function editorWorkspace(root: string) {
   let workspace = editorWorkspaces.get(root);
@@ -288,6 +294,10 @@ const server = http.createServer(async (req, res) => {
   const parts = url.pathname.split('/').filter(Boolean);
   let admitManagement = async () => {};
   try {
+    if (rehearsal) {
+      if (await rehearsal.serve(req, res, url.pathname)) return;
+      if (!rehearsal.accepts(method, url.pathname)) return json(res, 404, { code: 'COMPILED_PROMOTION_ROUTE_UNAVAILABLE' });
+    }
     if (v1Identity && await v1Identity.handle(req, res)) return;
     if (cliReadonly && await cliReadonly(req, res)) return;
     if (v1Identity && await v1Identity.handleAdministration(req, res)) return;
@@ -723,7 +733,11 @@ const artifactWatcher = editorSecurity.enabled ? await startApplicationArtifactW
 
 server.listen(port, editorSecurity.enabled ? '127.0.0.1' : '0.0.0.0', () => console.log(`UI Platform API listening on http://localhost:${port}`));
 
+let shuttingDown = false;
 async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (rehearsal) await new Promise<void>(resolve => server.close(() => resolve()));
   stopWatcher();
   await artifactWatcher?.close();
   await stopAllPreviews();
@@ -733,7 +747,7 @@ async function shutdown() {
   v1Identity?.close();
   developmentApplications?.close();
   wp1Store?.close();
-  server.close(() => process.exit(0));
+  if (!rehearsal) server.close(() => process.exit(0));
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

@@ -106,9 +106,19 @@ const has = (target: TargetDefinition, actor: string, action: PortablePromotionA
 const offered = (target: TargetDefinition, input: Input) =>
   target.offers.some(offer => offer.sourceEnvironmentId === input.sourceEnvironmentId && offer.publicationId === input.publicationId);
 
-export async function loadManagedPromotion(configFile: string, authenticate: AuthenticatePromotion) {
+export async function verifyManagedPromotionBuilder(configFile: string, expectedBuilderEndpoint: string) {
   const registry = await openRegistry(configFile);
-  await registry.read();
+  if ((await registry.read()).builderEndpoint !== expectedBuilderEndpoint) reject('MANAGED_PROMOTION_CONFIG_INVALID');
+}
+
+export async function loadManagedPromotion(configFile: string, authenticate: AuthenticatePromotion, expectedBuilderEndpoint?: string) {
+  const registry = await openRegistry(configFile);
+  const readRegistry = async () => {
+    const current = await registry.read();
+    if (expectedBuilderEndpoint && current.builderEndpoint !== expectedBuilderEndpoint) reject('MANAGED_PROMOTION_CONFIG_INVALID');
+    return current;
+  };
+  await readRegistry();
   const admitted = new Map<string, { assert(): Promise<void>; transportKey: string; expiresAt: number }>();
   return async (req: IncomingMessage, res: ServerResponse) => {
     if (req.url === authorityEndpoint) {
@@ -136,7 +146,7 @@ export async function loadManagedPromotion(configFile: string, authenticate: Aut
       const actor = await authenticate(req, applicationKey, locator);
       const expiresAt = actor.expiresAt;
       if (!expiresAt || expiresAt <= Date.now()) return reject('MANAGED_PROMOTION_SESSION_EXPIRED', 401);
-      const spec = await registry.read();
+      const spec = await readRegistry();
       const candidates = spec.targets.filter(target => sameScope(target, { ...actor, applicationKey }));
       const send = async (target: TargetDefinition, action: Operation, payload: Input) => {
         await actor.assert();

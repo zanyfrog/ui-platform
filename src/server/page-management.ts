@@ -21,7 +21,7 @@ export function assertPageIdentities(pages: ArtifactBundle[]): void {
   const ids = new Set<string>();
   for (const page of pages) {
     const id = page.metadata?.artifactId;
-    if (typeof id !== 'string' || !/^art_[\w-]+$/.test(id) || page.metadata?.kind !== 'page' || ids.has(id)) pageFailure(422, 'CLI_PAGE_IDENTITY_INVALID', 'Page identities are missing, invalid or ambiguous.');
+    if (typeof id !== 'string' || !/^art_[\w-]+$/.test(id) || page.metadata?.kind !== 'page' || ids.has(id)) return pageFailure(422, 'CLI_PAGE_IDENTITY_INVALID', 'Page identities are missing, invalid or ambiguous.');
     ids.add(id);
   }
 }

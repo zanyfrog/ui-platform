@@ -20,14 +20,14 @@ import { RoleBundleRecoveryRequiredError } from '@ui-platform/artifacts/storage'
 import { NativeUiBasePathError } from './native-ui-base.js';
 
 /** Read-only orchestration over owner services. No second discovery registry. */
-export function createBuilderWorkspaceHandler(identity: V1DevelopmentIdentity, security: ArtifactEditorSecurity) {
+export function createBuilderWorkspaceHandler(identity: V1DevelopmentIdentity, security: ArtifactEditorSecurity, promotionRehearsal = false) {
   const validations = new Map<string, ProblemsValidation>();
   return async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
     const url = new URL(req.url ?? '/', 'http://localhost'), parts = url.pathname.split('/').filter(Boolean);
     if (parts[0] !== 'api' || parts[1] !== 'apps' || parts[3] !== 'builder-workspace') return false;
     const send = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(value));
     try {
-      if (process.env.NODE_ENV !== 'development' || !import.meta.url.endsWith('.ts')) throw new Error('WORKSPACE_DEVELOPMENT_ONLY');
+      if (process.env.NODE_ENV !== 'development' || (!promotionRehearsal && !import.meta.url.endsWith('.ts'))) throw new Error('WORKSPACE_DEVELOPMENT_ONLY');
       security.workspacePrincipal(req, req.method === 'POST');
       return await withApplicationMutation(appPath(decodeURIComponent(parts[2])), async () => {
       const policyDigest = identity.policyDigest();

@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.server.json",
+  "compilerOptions": { "noEmitOnError": true },
+  "include": ["src/server/index.ts", "src/server/managed-promotion-target.ts"]
+}
