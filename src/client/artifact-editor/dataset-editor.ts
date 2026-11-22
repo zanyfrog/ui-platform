@@ -1,3 +1,4 @@
+import '@ui-base/ui/toggle';
 import { ApplicationDataClient, createSessionApplicationDataTransport } from '@uib/platform-core/application-data';
 import type { AuthoringDatasetSchema, DatasetDevelopmentStatus, DatasetMigrationPreview } from '../../shared/dataset-authoring.js';
 import type { EditorRuntimeContext } from './context.js';
@@ -5,7 +6,7 @@ import type { EditorPluginScope } from './plugins.js';
 import { createEditorSessionBinding } from './session.js';
 
 type Capabilities = DatasetDevelopmentStatus['capabilities'];
-type State = { capabilities?: Capabilities; status?: DatasetDevelopmentStatus; message?: string; records?: Record<string, unknown>[]; assignment?: { ownerDatasetId: string; targetDatasetId: string; targetActiveField: string };
+type State = { capabilities?: Capabilities; status?: DatasetDevelopmentStatus; message?: string; assignment?: { ownerDatasetId: string; targetDatasetId: string; targetActiveField: string };
   migrationPreview?: { sourceChecksum: string; result: DatasetMigrationPreview } };
 const states = new WeakMap<EditorRuntimeContext, State>();
 const stateFor = (context: EditorRuntimeContext) => { let state = states.get(context); if (!state) { state = {}; states.set(context, state); } return state; };
@@ -202,55 +203,261 @@ export function renderDatasetPermissions(container: HTMLElement, context: Editor
     container.append(el('p', 'Schema-embedded visibility, editability, labels and permission references are unsupported. I-AM rules use the permanent IDs above. This editor does not automatically grant the creator runtime or security authority.'));
   } catch { container.append(el('p', 'Repair the source to inspect permission references.')); }
 }
-export function renderDatasetRecords(container: HTMLElement, context: EditorRuntimeContext, _scope: EditorPluginScope) {
-  const state = stateFor(context), schema = state.status?.appliedSchema;
-  if (!schema) {
-    container.append(el('p', state.message ?? 'Load the verified applied schema before using records.'), button('Load applied Dataset status', () => {
-      void context.perform(async () => {
-        try { state.status = await datasetRequest<DatasetDevelopmentStatus>(context, 'status'); state.message = state.status.appliedSchema ? undefined : 'Apply the Dataset before using Records.'; }
-        catch (error) { state.message = (error as Error).message; }
-      }).catch(error => { container.append(el('p', error.message)); });
-    }, context.pending)); return;
+type EligibilityField = { fieldId: string; write: 'eligible' | 'denied' | 'conditional'; state?: 'value' | 'unset'; value?: unknown };
+type RecordId = string | number;
+type RecordPublication = NonNullable<DatasetDevelopmentStatus['publication']>;
+type RecordEligibility = { recordId?: RecordId; fields: EligibilityField[]; expiresAt: number };
+type RecordsView = { schema: AuthoringDatasetSchema; publication: RecordPublication; createId: string; entries: RecordEligibility[] };
+type RecordsDraft = { entry: RecordEligibility; values: Map<string, unknown> };
+type RecordsState = {
+  locator: string; session: ReturnType<typeof createEditorSessionBinding>;
+  view?: RecordsView; draft?: RecordsDraft; busy?: boolean; message?: string;
+};
+const recordsStates = new WeakMap<EditorRuntimeContext, RecordsState>();
+const validRecordId = (value: unknown): value is RecordId =>
+  typeof value === 'string' ? value.length > 0 && value.length <= 512 : typeof value === 'number' && Number.isFinite(value);
+const samePublication = (a: RecordPublication, b?: RecordPublication) => a.version === b?.version && a.checksum === b?.checksum;
+
+async function loadRecordEligibility(client: ApplicationDataClient, view: RecordsView, recordId?: RecordId): Promise<RecordEligibility> {
+  const { schema, publication } = view;
+  const fieldIds = schema.fields.map(field => field.id);
+  if (!fieldIds.length || fieldIds.length > 32) throw new Error('Record eligibility unavailable.');
+  const intent = { datasetId: schema.dataset.id, fieldIds };
+  const result = await client.recordEligibility(recordId === undefined ? { ...intent, operation: 'create' }
+    : { ...intent, operation: 'update', recordId }) as {
+      version: number; datasetId: string; operation: string; recordId?: RecordId;
+      publication?: RecordPublication; fields: EligibilityField[]; expiresAt: string;
+    } | null;
+  const expiresAt = Date.parse(result?.expiresAt ?? '');
+  if (!result || result.version !== 1 || result.datasetId !== intent.datasetId ||
+      result.operation !== (recordId === undefined ? 'create' : 'update') || !Object.is(result.recordId, recordId) ||
+      !samePublication(publication, result.publication) || !Number.isFinite(expiresAt) || expiresAt <= Date.now() ||
+      !Array.isArray(result.fields) || new Set(result.fields.map(field => field?.fieldId)).size !== result.fields.length ||
+      result.fields.some(field => !field || !fieldIds.includes(field.fieldId) ||
+        !['eligible', 'denied', 'conditional'].includes(field.write) ||
+        (recordId === undefined ? Object.hasOwn(field, 'state') || Object.hasOwn(field, 'value')
+          : field.state === 'unset' ? Object.hasOwn(field, 'value')
+            : field.state !== 'value' || !Object.hasOwn(field, 'value') || field.value == null ||
+              !fieldValueIsValid(schema.fields.find(item => item.id === field.fieldId)!, field.value)))) {
+    throw new Error('Record eligibility unavailable.');
   }
-  container.append(el('p', `Records use applied schema version ${state.status?.publication?.version}; unsaved or newer source does not change record fields.`));
-  container.append(el('p', 'These are real development records. Every operation uses the protected Application data service.'));
-  if (state.message) container.append(el('p', state.message));
-  const endpoint = `/api/apps/${encodeURIComponent(context.applicationKey)}/application-data`;
-  const perform = (action: (client: ApplicationDataClient) => Promise<unknown>) => {
-    const binding = createEditorSessionBinding();
+  return { recordId, fields: result.fields, expiresAt };
+}
+
+function fieldValueIsValid(field: AuthoringDatasetSchema['fields'][number], value: unknown) {
+  if (value === undefined || value === null) return !field.required;
+  if (field.type === 'boolean') return typeof value === 'boolean';
+  if (field.type === 'number') return typeof value === 'number' && Number.isFinite(value);
+  if (field.type === 'json') return true;
+  return typeof value === 'string' && (!field.required || value.length > 0);
+}
+
+export function renderDatasetRecords(container: HTMLElement, context: EditorRuntimeContext, _scope: EditorPluginScope) {
+  const state = stateFor(context);
+  const locator = JSON.stringify([context.applicationKey, context.snapshot?.artifact.locator]);
+  let existing = recordsStates.get(context);
+  try { existing?.session.assert(); } catch { existing = undefined; }
+  const records: RecordsState = existing?.locator === locator ? existing : { locator, session: createEditorSessionBinding() };
+  recordsStates.set(context, records);
+  const isCurrent = () => recordsStates.get(context) === records && !context.suspended &&
+    locator === JSON.stringify([context.applicationKey, context.snapshot?.artifact.locator]);
+  const assertCurrent = () => {
+    records.session.assert();
+    if (!isCurrent()) throw new Error('Records access changed.');
+  };
+  const verifyStatus = async () => {
+    const status = await datasetRequest<DatasetDevelopmentStatus>(context, 'status');
+    assertCurrent();
+    if (!status.appliedSchema || !status.publication?.checksum || !Number.isSafeInteger(status.publication.version))
+      throw new Error('Applied Dataset unavailable.');
+    state.status = status;
+    return { schema: status.appliedSchema, publication: status.publication };
+  };
+
+  const endpoint = '/api/apps/' + encodeURIComponent(context.applicationKey) + '/application-data';
+  const transport = createSessionApplicationDataTransport({ endpoint });
+  const client = new ApplicationDataClient({ async send(path, intent) {
+    assertCurrent();
+    const result = await transport.send(path, intent);
+    assertCurrent();
+    return result;
+  } });
+  const reload = async () => {
+    const { schema, publication } = await verifyStatus();
+    const next: RecordsView = { schema, publication, createId: crypto.randomUUID(), entries: [] };
+    // Ordinary protected projection discovers readable record identities. Values come from the eligibility response.
+    const listing = await client.read(schema.dataset.id, { select: ['id'] }) as { id: RecordId }[];
+    if (!Array.isArray(listing) || listing.some(row => !validRecordId(row?.id)) ||
+        new Set(listing.map(row => row.id)).size !== listing.length) throw new Error('Record list unavailable.');
+    for (const { id } of listing) next.entries.push(await loadRecordEligibility(client, next, id));
+    next.entries.unshift(await loadRecordEligibility(client, next));
+    assertCurrent();
+    if (next.entries.some(entry => entry.expiresAt <= Date.now())) throw new Error('Record eligibility expired.');
+    records.view = next;
+  };
+  const perform = (action?: () => Promise<void>) => {
+    if (records.busy || context.pending || !isCurrent()) return;
+    records.busy = true;
+    records.view = undefined;
+    records.message = undefined;
+    let submitted = false;
     void context.perform(async () => {
       try {
-        await binding.headers();
-        const transport = createSessionApplicationDataTransport({ endpoint });
-        const client = new ApplicationDataClient({ async send(path, intent) { binding.assert(); if (context.suspended) throw new Error('Access suspended.'); const value = await transport.send(path, intent); binding.assert(); if (context.suspended) throw new Error('Access suspended.'); return value; } });
-        const result = await action(client) as { success?: boolean; errors?: { message: string }[]; commitOutcome?: string };
-        if (result?.success === false) throw new Error(`${result.errors?.map(e => e.message).join('; ')} (commit: ${result.commitOutcome})`);
-        state.records = await client.read(schema.dataset.id) as Record<string, unknown>[]; state.message = 'Records reloaded from the protected service.';
-      } catch (error) { state.message = (error as Error).message; }
-    }).catch(error => { container.append(el('p', error.message)); });
+        await records.session.headers();
+        if (action) {
+          await action();
+          submitted = true;
+          records.draft = undefined;
+        }
+        await reload();
+        records.message = 'Records reloaded from the protected service.';
+      } catch {
+        records.message = submitted ? 'The save completed. Records could not be reloaded.'
+          : action ? 'The record could not be verified or saved. Check protected records before attempting another save.'
+            : 'Records are unavailable. Reload to check current access.';
+      } finally { records.busy = false; }
+    }).catch(() => {
+      records.busy = false;
+      if (isCurrent()) container.append(el('p', 'Records are unavailable.'));
+    });
   };
-  container.append(button('Reload records', () => perform(client => client.read(schema.dataset.id)), context.pending));
-  const editor = (row: Record<string, unknown>, creating: boolean) => {
-    const form = el('form'), values: Record<string, unknown> = {};
-    for (const field of schema.fields) {
-      if (!creating && !Object.hasOwn(row, field.key)) continue;
-      const label = el('label', field.key), input = el('input'); input.setAttribute('aria-label', `${creating ? 'New' : 'Edit'} ${field.key}`);
-      input.value = row[field.key] === undefined ? '' : field.type === 'json' ? JSON.stringify(row[field.key]) : String(row[field.key]);
-      input.disabled = context.pending || !creating && field.key === 'id'; if (field.key === 'id') values.id = row.id;
-      input.oninput = () => { if (input.value === '' && creating) { delete values[field.key]; return; } values[field.key] = input.value; };
-      label.append(input); form.append(label);
+  const notice = el('p', records.message); notice.setAttribute('aria-live', 'polite');
+  const discard = button('Discard changes and reload', () => {
+    records.draft = undefined;
+    perform();
+  }, context.pending || records.busy);
+  discard.hidden = !records.draft;
+  const view = records.view;
+  const reloadButton = button(state.status?.appliedSchema ? 'Reload records' : 'Load applied Dataset status', () => {
+    if (!records.draft) perform();
+    else {
+      notice.textContent = 'Save or discard your changes before reloading.';
+      discard.hidden = false;
     }
-    const payload = () => Object.fromEntries(Object.entries(values).map(([key, value]) => {
-      const type = schema.fields.find(f => f.key === key)?.type;
-      if (type === 'json') return [key, JSON.parse(String(value))];
-      if (type === 'number') { const number = Number(value); if (!Number.isFinite(number) || value === '') throw new Error(`${key} requires a number.`); return [key, number]; }
-      if (type === 'boolean') { if (!['true', 'false'].includes(String(value))) throw new Error(`${key} requires true or false.`); return [key, String(value) === 'true']; }
-      return [key, value];
-    }));
-    form.append(button(creating ? 'Create record' : 'Update record', () => perform(client => creating ? client.create(schema.dataset.id, [payload()]) : client.update(schema.dataset.id, [payload()])), context.pending));
-    if (!creating) form.append(button('Delete record', () => { if (confirm('Delete this development record?')) perform(client => client.delete(schema.dataset.id, [{ id: row.id }])); }, context.pending));
-    return form;
+  }, context.pending || records.busy);
+  container.append(notice, reloadButton, discard);
+  if (!view || !isCurrent() || records.busy) return;
+  container.prepend(el('p', 'Records use applied schema version ' + view.publication.version + '.'));
+  const { schema } = view;
+
+  const submit = (entry: RecordEligibility, values: Map<string, unknown>, deleting = false) => {
+    if (records.draft && records.draft.entry !== entry) return;
+    perform(async () => {
+      const applied = await verifyStatus();
+      if (applied.schema.dataset.id !== schema.dataset.id || !samePublication(view.publication, applied.publication))
+        throw new Error('Applied Dataset changed.');
+      // Always recheck before a write so an unexpired advisory result cannot preserve revoked access.
+      const fresh = await loadRecordEligibility(client, view, entry.recordId);
+      if (JSON.stringify(fresh.fields) !== JSON.stringify(entry.fields)) throw new Error('Record or eligibility changed.');
+      if ([...values.keys()].some(fieldId => !fresh.fields.some(field => field.fieldId === fieldId && field.write === 'eligible')))
+        throw new Error('Record eligibility changed.');
+      const payload = Object.fromEntries([...values].map(([fieldId, value]) => [schema.fields.find(field => field.id === fieldId)!.key, value]));
+      if (entry.recordId !== undefined) payload.id = entry.recordId;
+      else if (!Object.hasOwn(payload, 'id') && schema.fields.some(field => field.key === 'id' &&
+        fresh.fields.some(item => item.fieldId === field.id && item.write === 'eligible'))) payload.id = view.createId;
+      const result = (deleting ? await client.delete(schema.dataset.id, [{ id: entry.recordId }])
+        : entry.recordId === undefined ? await client.create(schema.dataset.id, [payload])
+          : await client.update(schema.dataset.id, [payload])) as { success?: boolean };
+      if (result?.success !== true) throw new Error('Protected save failed.');
+    });
   };
-  container.append(editor({ id: crypto.randomUUID() }, true));
-  for (const row of state.records ?? []) container.append(editor(row, false));
+
+  const refreshControls: (() => void)[] = [];
+  for (const entry of view.entries) {
+    const creating = entry.recordId === undefined, form = el('form');
+    const values = records.draft?.entry === entry ? records.draft.values : new Map<string, unknown>();
+    const editable: HTMLElement[] = [];
+    const baseValue = (field: AuthoringDatasetSchema['fields'][number], eligibility?: EligibilityField) => creating
+      ? field.key === 'id' && eligibility?.write === 'eligible' ? view.createId : field.default
+      : eligibility?.value ?? null;
+    const change = (field: AuthoringDatasetSchema['fields'][number], value: unknown) => {
+      if (!isCurrent() || entry.expiresAt <= Date.now() || records.busy || (records.draft && records.draft.entry !== entry)) return;
+      if (Object.is(value, baseValue(field, entry.fields.find(item => item.fieldId === field.id)))) values.delete(field.id);
+      else values.set(field.id, value);
+      records.draft = values.size ? { entry, values } : undefined;
+      discard.hidden = !records.draft;
+      for (const refresh of refreshControls) refresh();
+    };
+    const valueFor = (field: AuthoringDatasetSchema['fields'][number], eligibility?: EligibilityField) =>
+      values.has(field.id) ? values.get(field.id) : baseValue(field, eligibility);
+    for (const field of schema.fields) {
+      const eligibility = entry.fields.find(item => item.fieldId === field.id);
+      if (!eligibility) continue;
+      const selected = valueFor(field, eligibility);
+      if (eligibility.write !== 'eligible' || (!creating && field.key === 'id')) {
+        form.append(el('p', field.key + ' — ' + (creating ? 'Read only' :
+          selected == null ? 'Not set' : field.type === 'boolean' ? selected ? 'Yes' : 'No' : String(selected)) + (creating ? '' : ' (read only)')));
+        continue;
+      }
+      if (field.type === 'boolean') {
+        if (field.required && typeof selected !== 'boolean') {
+          // Required UI-Base toggles normalize a null value to false. Native radios preserve the initial unanswered state.
+          const group = el('fieldset'); group.append(el('legend', field.key + ' (required)'));
+          const name = crypto.randomUUID();
+          for (const [label, value] of [['Yes', true], ['No', false]] as const) {
+            const option = el('label'), radio = el('input');
+            radio.type = 'radio'; radio.name = name; radio.required = true;
+            radio.onchange = () => { if (radio.checked) change(field, value); };
+            option.append(radio, label); group.append(option);
+          }
+          editable.push(group); form.append(group);
+        } else {
+          const toggle = document.createElement('uib-toggle');
+          toggle.setAttribute('labels', 'Not set,Yes,No');
+          toggle.setAttribute('label', field.key);
+          toggle.toggleAttribute('required', !!field.required);
+          if (typeof selected === 'boolean') toggle.setAttribute('value', String(selected));
+          toggle.addEventListener('uib-toggle-change', event => change(field,
+            (event as CustomEvent<{ newValue: boolean | null }>).detail.newValue));
+          editable.push(toggle); form.append(toggle);
+        }
+        continue;
+      }
+      const label = el('label', field.key), input = el('input');
+      input.setAttribute('aria-label', (creating ? 'New ' : 'Edit ') + field.key);
+      input.value = selected == null ? '' : field.type === 'json' ? JSON.stringify(selected) : String(selected);
+      input.oninput = () => {
+        let value: unknown = input.value;
+        try {
+          if (field.type === 'json') value = JSON.parse(input.value);
+          if (field.type === 'number') value = input.value.trim() === '' ? NaN : Number(input.value);
+          input.setCustomValidity(fieldValueIsValid(field, value) ? '' : 'Enter a valid value.');
+        } catch { value = undefined; input.setCustomValidity('Enter a valid value.'); }
+        change(field, value);
+      };
+      editable.push(input); label.append(input); form.append(label);
+    }
+    const unavailableRequired = creating && schema.fields.some(field => field.required &&
+      !entry.fields.some(item => item.fieldId === field.id && item.write === 'eligible') &&
+      !fieldValueIsValid(field, field.default));
+    if (unavailableRequired) form.append(el('p', 'This record cannot currently be created because a required value is unavailable.'));
+    const save = button(creating ? 'Create record' : 'Update record', () => {
+      if (!save.disabled && form.reportValidity()) submit(entry, values);
+    });
+    form.append(save);
+    const remove = creating ? undefined : button('Delete record', () => {
+      if (!records.draft && confirm('Delete this development record?')) submit(entry, new Map(), true);
+    });
+    if (remove) form.append(remove);
+    const refresh = () => {
+      const blocked = context.pending || records.busy || !!(records.draft && records.draft.entry !== entry);
+      const expired = entry.expiresAt <= Date.now();
+      for (const node of editable) {
+        if (node.hasAttribute('disabled') !== (blocked || expired)) node.toggleAttribute('disabled', blocked || expired);
+      }
+      save.disabled = blocked || (expired && !values.size) || unavailableRequired || (!creating && !values.size) ||
+        schema.fields.some(field => values.has(field.id)
+          ? values.get(field.id) === undefined || !fieldValueIsValid(field, values.get(field.id))
+          : creating && field.required && !fieldValueIsValid(field,
+            baseValue(field, entry.fields.find(item => item.fieldId === field.id))));
+      if (remove) remove.disabled = blocked || expired || !!records.draft;
+    };
+    refreshControls.push(refresh); refresh();
+    if (entry.expiresAt > Date.now()) setTimeout(() => {
+      if (!form.isConnected) return;
+      refresh();
+      notice.textContent = 'Field eligibility expired. Reload records or save pending changes to recheck access.';
+    }, entry.expiresAt - Date.now());
+    container.append(form);
+  }
 }

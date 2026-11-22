@@ -1,8 +1,10 @@
 import type { ProtectedRead, ProtectedWrite, ProtectedRecordDelete } from '@ui-platform/dataset-operations';
 
-export type ApplicationDataPath = 'queries' | 'operations';
+export type ApplicationDataPath = 'queries' | 'operations' | 'record-eligibility';
+export type RecordEligibilityIntent = { datasetId: string; fieldIds: string[] } &
+  ({ operation: 'create' } | { operation: 'update'; recordId: string | number });
 export interface ApplicationDataTransport {
-  send(path: ApplicationDataPath, intent: ProtectedRead | ProtectedWrite | ProtectedRecordDelete): Promise<unknown>;
+  send(path: ApplicationDataPath, intent: ProtectedRead | ProtectedWrite | ProtectedRecordDelete | RecordEligibilityIntent): Promise<unknown>;
 }
 export interface ApplicationDataHttpOptions {
   endpoint?: string;
@@ -20,6 +22,7 @@ export function createHttpApplicationDataTransport(options: ApplicationDataHttpO
       let response: Response;
       try {
         response = await request(`${endpoint}/${path}`, { method: 'POST',
+          ...(path === 'record-eligibility' ? { cache: 'no-store' as const } : {}),
           headers: { 'content-type': 'application/json', ...(credential ? { authorization: `Bearer ${credential}` } : {}) },
           body: JSON.stringify(intent) });
       } catch {
@@ -42,6 +45,7 @@ export function createSessionApplicationDataTransport(options: Omit<ApplicationD
 /** Shared Page/Form/Component Dataset operation path; no Form-specific persistence semantics. */
 export class ApplicationDataClient {
   constructor(private readonly transport: ApplicationDataTransport) {}
+  recordEligibility(intent: RecordEligibilityIntent): Promise<unknown> { return this.transport.send('record-eligibility', intent); }
   query(intent: ProtectedRead): Promise<unknown> { return this.transport.send('queries', intent); }
   execute(intent: ProtectedWrite): Promise<unknown> { return this.transport.send('operations', intent); }
   deleteRecordTarget(intent: ProtectedRecordDelete): Promise<unknown> { return this.transport.send('operations', intent); }

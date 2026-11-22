@@ -138,7 +138,7 @@ export class DevelopmentApplicationRuntime {
   }
   async handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
     const url = new URL(req.url ?? '/', 'http://localhost');
-    const match = /^\/api\/apps\/([^/]+)\/application-data\/(queries|operations|workflows)$/.exec(url.pathname);
+    const match = /^\/api\/apps\/([^/]+)\/application-data\/(queries|operations|workflows|record-eligibility)$/.exec(url.pathname);
     if (!match) return false;
     try {
       const applicationId = this.registry.byKey(decodeURIComponent(match[1]!))?.applicationId;
