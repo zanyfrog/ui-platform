@@ -229,6 +229,7 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
   for (const name of listeners) root.addEventListener(name, event => event.stopPropagation());
   function render(): void {
     if (disposed) return;
+    const restoreFormFocus = formRuntime?.captureFocus();
     const focused = root.activeElement as HTMLElement | null;
     const focusedNode = focused?.getAttribute('data-uip-node');
     const focusedPart = focused?.shadowRoot?.activeElement?.getAttribute('part');
@@ -349,13 +350,14 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
     style.textContent = options.assetUrl ? css.replace(/url\(\s*(['"]?)((?:\.\.\/|\.\/)*assets\/[^)'"\s]+)\1\s*\)/g, (_, _quote, relative: string) => `url("${options.assetUrl!(relative.replace(/^(?:\.\.\/)+|^\.\//, ''))}")`) : css;
     root.replaceChildren(style, fragment);
     paintActionError();
-    if (focusedNode && focusedPart) {
+    if (!restoreFormFocus && focusedNode && focusedPart) {
       const replacement = [...root.querySelectorAll<HTMLElement>('[data-uip-node]')].find(node => node.dataset.uipNode === focusedNode);
       const control = [...replacement?.shadowRoot?.querySelectorAll<HTMLElement>('[part]') ?? []].find(node => node.getAttribute('part') === focusedPart);
       control?.focus({ preventScroll: true });
     }
     if (fragmentsEnabled) scheduleFragment();
     formRuntime?.paint();
+    restoreFormFocus?.();
     for (const [key, instance] of nested) if (!used.has(key)) { instance.destroy(); nested.delete(key); }
   }
   render();

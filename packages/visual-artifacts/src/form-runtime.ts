@@ -7,6 +7,18 @@ export interface FormRuntimeOptions {
   services?: Record<string, (input: unknown) => unknown | Promise<unknown>>;
   fieldAuthorization?: Record<string, Record<string, { read?: boolean; write?: boolean }>>;
 }
+type TextControl = HTMLInputElement | HTMLTextAreaElement;
+
+function textControl(element: Element | null | undefined): TextControl | undefined {
+  return element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ? element : undefined;
+}
+
+function selectionControl(host: HTMLElement, editor: TextControl) {
+  const api = host as TextControl;
+  return typeof api.setSelectionRange === 'function' && typeof api.selectionStart === 'number' &&
+    typeof api.selectionEnd === 'number' ? api : editor;
+}
+
 export function attachFormRuntime(metadata: ArtifactMetadata, root: ShadowRoot, state: Record<string, unknown>, options: FormRuntimeOptions, inputs: () => Record<string, unknown>, render: () => void, emit: (name: string, payload: Record<string, unknown>) => void) {
   const form = metadata.form!;
   const lookups = new Map<string, { key: string; items?: LookupOption[]; error?: string }>();
@@ -67,32 +79,77 @@ export function attachFormRuntime(metadata: ArtifactMetadata, root: ShadowRoot, 
         if (lookup.error) state.submitError = lookup.error;
       }
       const raw = (state.rawJsonValues as Record<string, string>)[field.id];
-      if (raw !== undefined || value !== undefined) { control.setAttribute('value', raw ?? (field.codec === 'json' ? JSON.stringify(value) : String(value))); if (field.type === 'boolean') control.toggleAttribute('checked', Boolean(value)); }
+      if (raw !== undefined || value !== undefined) {
+        const text = raw ?? (field.codec === 'json' ? JSON.stringify(value) : String(value));
+        if (control instanceof HTMLTextAreaElement) control.value = text;
+        else control.setAttribute('value', text);
+        if (field.type === 'boolean') control.toggleAttribute('checked', Boolean(value));
+      }
       const error = root.querySelector(`[data-uip-field-error="${field.id}"]`);
       if (error) error.textContent = String((state.validation as Record<string, unknown>)?.[field.id] ?? '');
     }
     const error = root.querySelector('[data-uip-node="submit-error"]'); if (error) error.textContent = String(state.submitError ?? '');
     const saved = root.querySelector('[data-uip-node="saved-result"]'); if (saved) saved.textContent = state.savedRecord ? JSON.stringify(state.savedRecord, null, 2) : '';
   }
+  function captureFocus() {
+    const control = root.activeElement;
+    const field = form.fields.find(candidate => candidate.node === control?.getAttribute('data-uip-node'));
+    if (!(control instanceof HTMLElement) || !field) return;
+    // UI Base can emit input from the wrapper while its native editor holds focus.
+    const active = control.shadowRoot?.activeElement ?? control;
+    const editor = textControl(active);
+    const selection = editor && selectionControl(control, editor);
+    const start = selection?.selectionStart;
+    const end = selection?.selectionEnd;
+    const direction = selection?.selectionDirection;
+    const part = active.getAttribute('part');
+    const record = generation;
+    return () => {
+      const eligible = fields().find(candidate => candidate.id === field.id);
+      if (disposed || generation !== record || !eligible?.editable || eligible.visible === false) return;
+      const replacement = root.querySelector<HTMLElement>(`[data-uip-node="${field.node}"]`);
+      const formRoot = root.querySelector(`[data-uip-node="${form.node}"]`);
+      if (!replacement?.isConnected || replacement.localName !== control.localName ||
+          !formRoot?.contains(replacement) || replacement.closest('[hidden], [inert], [aria-hidden="true"], [disabled], [readonly]')) return;
+
+      const native = replacement.shadowRoot
+        ? [...replacement.shadowRoot.querySelectorAll<HTMLElement>(part ? '[part]' : 'input,textarea,select')]
+          .find(node => node.localName === active.localName && (!part || node.getAttribute('part') === part))
+        : replacement;
+      const target = textControl(native);
+      if (editor && (!target || target.type !== editor.type)) return;
+      if (!native?.getClientRects().length || getComputedStyle(native).visibility !== 'visible' ||
+          native.matches(':disabled, [readonly]') || native.closest('[hidden], [inert], [aria-hidden="true"]')) return;
+
+      const destination = target && selectionControl(replacement, target);
+      (destination ?? native).focus({ preventScroll: true });
+      if (destination && target && typeof start === 'number' && typeof end === 'number' && destination.selectionStart !== null) {
+        destination.setSelectionRange(Math.min(start, target.value.length), Math.min(end, target.value.length), direction ?? undefined);
+      }
+    };
+  }
   const capture = (event: Event) => {
-    const control = event.composedPath().find(node => node instanceof HTMLElement && node.hasAttribute('data-uip-node')) as HTMLElement | undefined;
+    const path = event.composedPath();
+    const control = path.find(node => node instanceof HTMLElement && node.hasAttribute('data-uip-node')) as HTMLElement | undefined;
     const field = fields().find(f => f.node === control?.dataset.uipNode);
-    if (!field || !field.editable || field.visible === false) return;
+    if (disposed || !control?.isConnected || control.getRootNode() !== root || !field || !field.editable || field.visible === false) return;
     // The nested native checkbox input precedes UI Base's reflected checked state.
     if (field.type === 'boolean' && event.type !== 'uib-forms-checkbox-change') return;
     const input = control as unknown as { value: unknown; checked: boolean };
     let changed = false;
-    try { const next = field.codec === 'json' ? JSON.parse(String(input.value)) : field.type === 'boolean' ? input.checked : field.type === 'number' && input.value !== '' ? Number(input.value) : input.value; changed = JSON.stringify(next) !== JSON.stringify(values()[field.key]) || Object.hasOwn(state.conversionErrors as object, field.id); values()[field.key] = next; delete (state.validation as Record<string, unknown>)[field.id]; }
+    try {
+      const next = field.codec === 'json' ? JSON.parse(String(input.value)) : field.type === 'boolean' ? input.checked :
+        field.type === 'number' && input.value !== '' ? Number(input.value) : input.value;
+      changed = JSON.stringify(next) !== JSON.stringify(values()[field.key]) || Object.hasOwn(state.conversionErrors as object, field.id);
+      if (changed) values()[field.key] = next;
+      delete (state.validation as Record<string, unknown>)[field.id];
+    }
     catch { const message = 'Enter valid JSON. The incomplete value has not been converted.'; (state.validation as Record<string, unknown>)[field.id] = message; (state.conversionErrors as Record<string, string>)[field.id] = message; (state.rawJsonValues as Record<string, string>)[field.id] = String(input.value); return; }
     delete (state.conversionErrors as Record<string, string>)[field.id]; delete (state.rawJsonValues as Record<string, string>)[field.id];
     if (!changed) return;
     state.dirty = true;
     if (field.type === 'boolean') { setTimeout(() => { if (!disposed) render(); }, 0); return; }
-    const focus = event.composedPath()[0] as HTMLInputElement, start = focus.selectionStart, end = focus.selectionEnd;
     render();
-    const replacement = root.querySelector<HTMLElement>(`[data-uip-node="${field.node}"]`);
-    const target = replacement?.shadowRoot?.querySelector<HTMLInputElement>('input,textarea');
-    if (target && !replacement?.hidden) { target.focus(); if (start !== null && end !== null && ['text', 'search', 'tel', 'url', 'password'].includes(target.type)) { try { target.setSelectionRange(start, end); } catch { /* Input type does not expose selection. */ } } }
   };
   const submit = async (event: Event) => {
     if (!(event.target instanceof HTMLElement) || event.target.dataset.uipNode !== form.node) return;
@@ -138,7 +195,7 @@ export function attachFormRuntime(metadata: ArtifactMetadata, root: ShadowRoot, 
   root.addEventListener('input', capture); root.addEventListener('change', capture);
   root.addEventListener('uib-forms-checkbox-change', capture);
   root.addEventListener('uib-forms-form-submit', submit);
-  return { paint, prepare() {
+  return { paint, captureFocus, prepare() {
     initialize();
     const calculations = formCalculations(metadata);
     for (const c of calculations) { const f = form.fields.find(f => f.datasetFieldId === c.fieldId)!; delete values()[f.key]; }
