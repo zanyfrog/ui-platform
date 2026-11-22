@@ -45,21 +45,26 @@ export function renderFormProofEditor(container: HTMLElement, context: EditorRun
 }
 
 /** Route proof editor: a small resolved-path preview plus direct source-backed controls. */
-export function renderRouteProofEditor(container: HTMLElement, context: EditorRuntimeContext, scope: EditorPluginScope) {
+export function renderRouteProofEditor(container: HTMLElement, context: EditorRuntimeContext, _scope: EditorPluginScope) {
   const render = () => {
     container.replaceChildren();
     const artifact = context.snapshot?.artifact, manifest = artifact?.manifest;
     if (!manifest || !['route', 'routeGroup'].includes(manifest.artifactType)) { container.append(el('p', 'Route proof editor is unavailable for this artifact.')); return; }
     const path = typeof manifest.config?.path === 'string' ? manifest.config.path : '';
-    container.append(el('p', 'Route proof editor · the preview is derived from the shared manifest working copy.'), el('p', path ? `Resolved local path: ${path.startsWith('/') ? path : `/${path}`}` : 'No valid route path is currently configured.'));
+    const preview = el('p');
+    const showPath = (value: string) => { preview.textContent = value ? `Resolved local path: ${value.startsWith('/') ? value : `/${value}`}` : 'No valid route path is currently configured.'; };
+    showPath(path);
+    container.append(el('p', 'Route proof editor · the preview is derived from the shared manifest working copy.'), preview);
     const input = el('input'); input.type = 'text'; input.value = path; input.setAttribute('aria-label', 'Route path proof editor'); input.disabled = !context.canEdit;
-    input.addEventListener('input', () => { const section = { id: 'route-proof', label: 'Route proof', target: 'manifest' as const, fields: [] }; writeProperty(context, section, { id: 'route-path', label: 'Route path', control: 'text', path: ['config', 'path'] }, ['config', 'path'], input.value); });
+    input.dataset.editorFocus = 'route-proof/path';
+    input.addEventListener('input', () => { const section = { id: 'route-proof', label: 'Route proof', target: 'manifest' as const, fields: [] }; writeProperty(context, section, { id: 'route-path', label: 'Route path', control: 'text', path: ['config', 'path'] }, ['config', 'path'], input.value); showPath(input.value); });
     container.append(input);
     if (manifest.artifactType === 'route') {
       const page = el('input'); page.type = 'text'; page.value = typeof manifest.config?.page === 'string' ? manifest.config.page : ''; page.setAttribute('aria-label', 'Page reference proof editor'); page.disabled = !context.canEdit;
+      page.dataset.editorFocus = 'route-proof/page';
       page.addEventListener('input', () => { const section = { id: 'route-proof', label: 'Route proof', target: 'manifest' as const, fields: [] }; writeProperty(context, section, { id: 'page', label: 'Page reference', control: 'text', path: ['config', 'page'] }, ['config', 'page'], page.value); });
       container.append(page);
     }
   };
-  scope.subscribe(render); render();
+  render();
 }

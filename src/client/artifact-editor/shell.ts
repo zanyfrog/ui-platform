@@ -1,3 +1,4 @@
+import type { EditorArtifactDto } from '../../shared/artifact-editor.js';
 import { EditorRuntimeContext } from './context.js';
 import { editingStatus } from './editing-lifecycle.js';
 import { discoverEditorArtifacts } from './transport.js';
@@ -16,9 +17,14 @@ export interface EditorPresentation {
   slotOrder?: EditorSlot[];
 }
 const tabLabels: Partial<Record<EditorTab, string>> = { overview: 'Overview', properties: 'Properties', source: 'Source', diagnostics: 'Saved diagnostics' };
-type TextSelectionHost = HTMLElement & { selectionStart: number | null; selectionEnd: number | null; selectionDirection: 'forward' | 'backward' | 'none' | null; setSelectionRange(start: number, end: number, direction?: 'forward' | 'backward' | 'none'): void };
-function supportsTextSelection(value: HTMLElement | undefined): value is TextSelectionHost {
-  return value instanceof HTMLInputElement || value instanceof HTMLTextAreaElement || value?.localName === 'uib-forms-textbox';
+function textInput(value: HTMLElement | undefined) {
+  if (value instanceof HTMLInputElement || value instanceof HTMLTextAreaElement) return value;
+  if (value?.localName === 'uib-forms-textbox') return value.shadowRoot?.querySelector('input') ?? undefined;
+}
+function sameDraft(previous: EditorArtifactDto | undefined, current: EditorArtifactDto) {
+  return previous?.manifestContent === current.manifestContent && previous.files.length === current.files.length &&
+    previous.files.every(file => current.files.some(next =>
+      next.path === file.path && next.content === file.content && next.role === file.role && next.language === file.language));
 }
 function order<T extends string>(requested: T[] | undefined, defaults: T[]): T[] {
   return [...new Set([...(requested ?? []).filter(value => defaults.includes(value)), ...defaults])];
@@ -33,21 +39,48 @@ export function mountEditorShell(container: HTMLElement, context: EditorRuntimeC
   const sourceState: SourceEditorState = {};
   let displayedLocator: string | undefined;
   let pluginCleanups: (() => void)[] = [];
+  let tabCleanups: (() => void)[] = [];
+  let mountedTabs: HTMLElement | undefined;
+  let tabContentStale = false;
+  let typingControl: HTMLElement | undefined;
+  let typingEvent: Event | undefined;
+  let displayedDraft: EditorArtifactDto | undefined;
+  let chrome: { header: HTMLElement; toolbar: HTMLElement; diagnostics: HTMLElement; extras: HTMLElement } | undefined;
   let destroyed = false;
   const shell = element('section'); shell.className = 'artifact-editor'; shell.setAttribute('aria-label', 'Generic Artifact Editor'); container.append(shell);
+  shell.addEventListener('input', event => {
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && focused.dataset.editorFocus && textInput(focused) && event.composedPath().includes(focused)) {
+      typingControl = focused;
+      typingEvent = event;
+    }
+  }, true);
   const run = (action: () => Promise<unknown>) => {
     message = ''; void action().catch(error => { message = error instanceof Error ? error.message : String(error); }).finally(render);
   };
   function button(label: string, action: () => void, disabled = false) {
     const control = element('button', label); control.type = 'button'; control.disabled = disabled; control.addEventListener('click', action); return control;
   }
-  function render() {
+  function render(keepTypingPanel = false) {
     if (destroyed) return;
     const focused = document.activeElement instanceof HTMLElement && shell.contains(document.activeElement) ? document.activeElement : undefined;
     const focusKey = focused?.dataset.editorFocus;
-    const selection = supportsTextSelection(focused) ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] as const : undefined;
-    for (const cleanup of pluginCleanups) cleanup(); pluginCleanups = [];
+    const focusPanel = focused?.closest('[data-editor-panel]')?.getAttribute('data-editor-panel');
+    const input = textInput(focused);
+    const selection = input ? [input.selectionStart, input.selectionEnd, input.selectionDirection] as const : undefined;
+    const scroll = input ? [input.scrollLeft, input.scrollTop] as const : undefined;
+    const focusedTab = focused?.dataset.editorTab;
     const snapshot = context.snapshot;
+    const sameArtifact = !!snapshot && snapshot.artifact.locator === displayedLocator;
+    // Input handlers update the working copy synchronously. A later notification may
+    // carry formatted or refreshed source, which must be rendered before the next edit.
+    const handlingInput = typingEvent !== undefined && typingEvent.eventPhase !== Event.NONE;
+    const wasTyping = focused !== undefined && focused === typingControl;
+    const keepTabs = keepTypingPanel && mountedTabs && chrome && wasTyping &&
+      mountedTabs.contains(focused) && focusPanel === activeTab && context.canEdit && sameArtifact &&
+      snapshot.saveState !== 'conflict' && (handlingInput || sameDraft(displayedDraft, snapshot.artifact));
+    displayedDraft = snapshot?.artifact;
+    for (const cleanup of pluginCleanups) cleanup(); pluginCleanups = [];
     if (workspace?.previewHost) workspace.previewHost.hidden = !snapshot || context.suspended || activeTab !== 'plugin:visual-form:preview';
     if (snapshot?.artifact.locator !== displayedLocator || !context.hasCopy) confirmDiscard = false;
     displayedLocator = snapshot?.artifact.locator;
@@ -104,6 +137,26 @@ export function mountEditorShell(container: HTMLElement, context: EditorRuntimeC
     const contributions = plugins.select(context);
     const openSource = () => { activeTab = 'source'; render(); };
     for (const issue of contributions.issues) diagnostics.append(element('p', issue));
+    const extras = element('footer', 'Build integration not configured. Git history and reverse references are not available.');
+    for (const plugin of contributions.selected.filter(value => value.contribution.slot !== 'tab')) {
+      const target = element('div'); target.dataset.editorContribution = plugin.key;
+      (plugin.contribution.slot === 'toolbar' ? toolbar : extras).append(target);
+      pluginCleanups.push(mountPlugin(target, context, plugin.render, openSource));
+    }
+    const nextChrome = { header, toolbar, diagnostics, extras };
+    // Editing and autosave still update status, but must not detach the focused
+    // control. The next panel navigation or non-typing change renders fresh panels.
+    if (keepTabs && chrome) {
+      for (const slot of ['header', 'toolbar', 'diagnostics', 'extras'] as const) chrome[slot].replaceWith(nextChrome[slot]);
+      chrome = nextChrome;
+      tabContentStale = true;
+      return;
+    }
+    for (const cleanup of tabCleanups) cleanup(); tabCleanups = [];
+    typingControl = undefined;
+    typingEvent = undefined;
+    tabContentStale = false;
+    chrome = nextChrome;
     const pluginTabs = contributions.selected.filter(value => value.contribution.slot === 'tab');
     const tabs = document.createElement('uib-tabs'); tabs.setAttribute('orientation', presentation.orientation === 'vertical' ? 'vertical' : 'horizontal');
     const tabOrder = order<EditorTab>(presentation.tabOrder, ['overview', 'properties', ...pluginTabs.map(value => value.key as EditorTab), 'source', 'diagnostics']);
@@ -112,6 +165,7 @@ export function mountEditorShell(container: HTMLElement, context: EditorRuntimeC
     if (snapshot) for (const id of tabOrder) {
       const plugin = pluginTabs.find(value => value.key === id);
       const tab = document.createElement('uib-tab'); tab.textContent = tabLabels[id] ?? plugin?.contribution.label ?? id;
+      tab.dataset.editorTab = id;
       const panel = document.createElement('uib-tab-panel'); panel.dataset.editorPanel = id;
       if (id === 'overview' && snapshot.artifact.visualForm) {
         panel.append(element('p', `Shared Form: ${snapshot.artifact.visualForm.componentId}. Definition changes affect all consumers. Source remains the existing Visual bundle.`));
@@ -122,7 +176,7 @@ export function mountEditorShell(container: HTMLElement, context: EditorRuntimeC
       } else if (id === 'properties') {
         renderProperties(panel, context, openSource);
       } else if (plugin) {
-        pluginCleanups.push(mountPlugin(panel, context, plugin.render, openSource));
+        tabCleanups.push(mountPlugin(panel, context, plugin.render, openSource));
       } else if (id === 'source') {
         renderSourceEditor(panel, context, sourceState);
       } else {
@@ -139,22 +193,34 @@ export function mountEditorShell(container: HTMLElement, context: EditorRuntimeC
       }
       tabs.append(tab, panel);
     }
-    tabs.addEventListener('uib-tabs-change', event => { activeTab = tabOrder[Number((event as CustomEvent).detail?.newValue)] ?? activeTab; if (workspace?.previewHost) workspace.previewHost.hidden = !context.snapshot || context.suspended || activeTab !== 'plugin:visual-form:preview'; });
-    const extras = element('footer', 'Build integration not configured. Git history and reverse references are not available.');
-    for (const plugin of contributions.selected.filter(value => value.contribution.slot !== 'tab')) {
-      const target = element('div'); target.dataset.editorContribution = plugin.key;
-      (plugin.contribution.slot === 'toolbar' ? toolbar : extras).append(target);
-      pluginCleanups.push(mountPlugin(target, context, plugin.render, openSource));
-    }
-    const slots = { header, toolbar, tabs, diagnostics, extras };
+    tabs.addEventListener('uib-tabs-change', event => {
+      const nextTab = tabOrder[Number((event as CustomEvent).detail?.newValue)] ?? activeTab;
+      if (nextTab === activeTab) return;
+      activeTab = nextTab;
+      if (workspace?.previewHost) workspace.previewHost.hidden = !context.snapshot || context.suspended || activeTab !== 'plugin:visual-form:preview';
+      if (tabContentStale) queueMicrotask(() => {
+        if (mountedTabs === tabs && activeTab === nextTab && tabContentStale) render();
+      });
+    });
+    mountedTabs = tabs;
+    const slots = { ...nextChrome, tabs };
     shell.replaceChildren(...order(presentation.slotOrder, ['header', 'toolbar', 'tabs', 'diagnostics', 'extras']).map(id => slots[id]));
-    if (focusKey) {
-      const next = [...shell.querySelectorAll<HTMLElement>('[data-editor-focus]')].find(value => value.dataset.editorFocus === focusKey && value.closest('[data-editor-panel]')?.getAttribute('data-editor-panel') === focused?.closest('[data-editor-panel]')?.getAttribute('data-editor-panel'));
-      next?.focus({ preventScroll: true });
-      if (selection && selection[0] !== null && selection[1] !== null && supportsTextSelection(next)) next.setSelectionRange(selection[0], selection[1], selection[2] ?? undefined);
+    if (sameArtifact && focusedTab) tabs.querySelector<HTMLElement>('uib-tab[selected]')?.focus({ preventScroll: true });
+    if (sameArtifact && focusKey && focusPanel === activeTab) {
+      const panel = [...tabs.querySelectorAll<HTMLElement>('[data-editor-panel]')].find(value => value.dataset.editorPanel === activeTab);
+      const next = [...panel?.querySelectorAll<HTMLElement>('[data-editor-focus]') ?? []].find(value => value.dataset.editorFocus === focusKey);
+      const replacement = textInput(next);
+      (replacement ?? next)?.focus({ preventScroll: true });
+      if (selection && selection[0] !== null && selection[1] !== null && replacement?.selectionStart != null)
+        replacement.setSelectionRange(selection[0], selection[1], selection[2] ?? undefined);
+      if (scroll && replacement) {
+        replacement.scrollLeft = scroll[0];
+        replacement.scrollTop = scroll[1];
+      }
+      if (wasTyping && replacement && document.activeElement === next) typingControl = next;
     }
   }
-  const unsubscribe = context.subscribe(() => { message = ''; render(); });
+  const unsubscribe = context.subscribe(() => { message = ''; render(true); });
   const detachPlugins = plugins.subscribe(render); render();
   return {
     navigate(section?: string, location?: SourceEditorState['selected']) {
@@ -163,7 +229,7 @@ export function mountEditorShell(container: HTMLElement, context: EditorRuntimeC
       } else if (section && ['overview', 'properties', 'source', 'diagnostics'].includes(section)) { activeTab = section as EditorTab; render(); }
     },
     setPresentation(next: EditorPresentation) { presentation = next; render(); },
-    destroy() { destroyed = true; unsubscribe(); detachPlugins(); for (const cleanup of pluginCleanups) cleanup(); pluginCleanups = []; shell.remove(); },
+    destroy() { destroyed = true; unsubscribe(); detachPlugins(); for (const cleanup of [...tabCleanups, ...pluginCleanups]) cleanup(); tabCleanups = []; pluginCleanups = []; shell.remove(); },
   };
 }
 

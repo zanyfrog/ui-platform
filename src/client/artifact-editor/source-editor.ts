@@ -40,30 +40,51 @@ export function renderSourceEditor(container: HTMLElement, context: EditorRuntim
   container.replaceChildren();
   const docs = documents(context);
   if (!docs.length) return;
-  let current = docs.find(document => document.key === state.selected?.file) ?? docs[0];
+  const current = docs.find(document => document.key === state.selected?.file) ?? docs[0];
   const label = document.createElement('label'); label.textContent = 'Source file';
   const select = document.createElement('select'); select.setAttribute('aria-label', 'Source file');
   for (const document of docs) select.append(new Option(document.label, document.key));
   select.value = current.key;
   select.disabled = !context.canEdit;
-  select.addEventListener('change', () => { state.selected = { file: select.value }; renderSourceEditor(container, context, state); });
+  select.dataset.editorFocus = 'source/file-picker';
+  select.addEventListener('change', () => {
+    state.selected = { file: select.value };
+    renderSourceEditor(container, context, state);
+    container.querySelector('select')?.focus({ preventScroll: true });
+  });
   label.append(select); container.append(label);
   const capability = document.createElement('p');
   capability.textContent = artifact.capabilities.format
     ? 'Raw edits share the Properties and plugin working copy. Save now uses Foundation’s existing transactional formatter and validation.'
     : 'Raw source is read-only for this authorization.';
   container.append(capability);
-  const warning = sourceWarning(current);
-  if (warning) { const note = document.createElement('p'); note.className = 'editor-compatibility'; note.textContent = warning; container.append(note); }
+  const note = document.createElement('p');
+  note.className = 'editor-compatibility';
+  const showWarning = (source: string) => {
+    const warning = sourceWarning({ ...current, source });
+    note.textContent = warning ?? '';
+    note.hidden = !warning;
+  };
+  showWarning(current.source);
+  container.append(note);
   const editor = document.createElement('textarea');
   editor.className = 'artifact-source-editor'; editor.spellcheck = false; editor.value = current.source;
   editor.disabled = !context.canEdit; editor.setAttribute('aria-label', `Source for ${current.key}`); editor.dataset.editorFocus = `source/${current.key}`;
-  const target = state.selected?.file === current.key && state.selected.line ? position(current.source, state.selected.line, state.selected.column) : undefined;
-  editor.addEventListener('input', () => current.set(editor.value));
+  const location = state.selected;
+  if (location) state.selected = { file: current.key };
+  const target = location?.file === current.key && location.line ? position(editor.value, location.line, location.column) : undefined;
+  editor.addEventListener('input', () => {
+    current.set(editor.value);
+    showWarning(editor.value);
+  });
   container.append(editor);
   if (target !== undefined) {
     // The shell preserves focus during ordinary edits; diagnostic navigation deliberately moves it.
-    requestAnimationFrame(() => { if (editor.isConnected) { editor.focus({ preventScroll: true }); editor.setSelectionRange(target, target); } });
+    requestAnimationFrame(() => {
+      if (!editor.isConnected || container.closest('[hidden]')) return;
+      editor.focus({ preventScroll: true });
+      editor.setSelectionRange(target, target);
+    });
   }
 }
 
