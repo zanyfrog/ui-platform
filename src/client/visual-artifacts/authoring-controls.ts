@@ -1,3 +1,4 @@
+import { iconAction } from '../components/compact-workspace.js';
 import type { Action, ArtifactMetadata, DatasetDefinition, Expression, PublicInterface } from '@ui-platform/visual-artifacts';
 
 const el = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string) => { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; return node; };
@@ -49,19 +50,22 @@ export interface AuthoringOptions {
   error(cause: unknown): void;
   draft?: { kind?: string; event?: string; workflows?: Array<{ id: string; displayName: string }>; datasets?: Array<{ name?: string; appliedSchema?: DatasetDefinition }> };
   refresh?(): void;
+  organized?: boolean;
+  configuration?: { state?: string; query?: number };
 }
 export function compositionAuthoring(parent: HTMLElement, options: AuthoringOptions) {
   const { metadata, node, change, error } = options;
   if (!node) {
     const name = textControl(parent, 'Artifact display name', metadata.displayName); name.onchange = () => change(m => { m.displayName = name.value; });
     if (metadata.kind === 'page') { const route = textControl(parent, 'Page route', metadata.route); route.onchange = () => change(m => { m.route = route.value; }); }
+    if (options.organized && metadata.kind === 'page') {
+      pageConfiguration(parent, options);
+      return;
+    }
     const group = el('fieldset'); group.append(el('legend', 'Local state')); parent.append(group);
-    for (const [key, value] of Object.entries(metadata.state ?? {})) valueControls(group, `State ${key}`, value, next => change(m => { m.state![key] = next; }));
-    const state = textControl(group, 'New local state');
-    const stateType = choice(group, 'New local state type', ['result', 'string', 'number', 'boolean', 'object', 'array'].map(value => [value, value]));
-    button(group, 'Declare local state', () => { if (!/^[A-Za-z][\w]*$/.test(state.value) || ['constructor', 'prototype', '__proto__'].includes(state.value) || Object.hasOwn(metadata.state ?? {}, state.value)) throw new Error('Choose a new local state name.'); change(m => { (m.state ??= {})[state.value] = stateType.value === 'object' ? {} : stateType.value === 'array' ? [] : stateType.value === 'number' ? 0 : stateType.value === 'boolean' ? false : stateType.value === 'string' ? '' : null; }); }, error);
+    stateControls(group, options);
     const queries = el('fieldset'); queries.append(el('legend', 'Dataset queries on load')); parent.append(queries);
-    queryControls(queries, options, action => change(m => { m.onLoad = [...(m.onLoad ?? []).filter(item => !(item.kind === 'service' && item.resultState === action.resultState)), action]; }));
+    queryControls(queries, options, action => replaceQuery(options, action));
     for (const action of metadata.onLoad ?? []) if (action.kind === 'service' && action.resultState) button(queries, `Remove initial query ${action.resultState}`, () => change(m => { m.onLoad = m.onLoad?.filter(item => !(item.kind === 'service' && item.resultState === action.resultState)); }), error);
     if (metadata.kind !== 'page') publicControls(parent, metadata.public, change, error);
     return;
@@ -71,7 +75,7 @@ export function compositionAuthoring(parent: HTMLElement, options: AuthoringOpti
     slot.onchange = () => options.slot!.change(slot.value);
   }
   if (options.slots?.length) parent.append(el('p', `Declared slots: ${options.slots.join(', ')}. Insert a child and assign its slot.`));
-  const binding = el('fieldset'); binding.append(el('legend', 'Instance binding')); parent.append(binding);
+  const binding = el('fieldset'); binding.append(el('legend', 'Instance binding')); binding.dataset.inspectorGroup = 'bindings'; parent.append(binding);
   const targets = options.bindingTargets ?? ['text'];
   const target = choice(binding, 'Binding target', targets.map(v => [v, v]));
   const expr = expressionControl(binding, 'Binding');
@@ -80,11 +84,11 @@ export function compositionAuthoring(parent: HTMLElement, options: AuthoringOpti
     const row = el('p', `${existing.target}: ${typeof existing.value === 'string' ? existing.value : 'declarative expression'}`); binding.append(row);
     button(row, `Remove binding ${existing.target}`, () => change(m => { m.bindings = m.bindings?.filter(item => item !== m.bindings?.find(candidate => candidate.node === node && candidate.target === existing.target)); }), error);
   }
-  const visibility = el('fieldset'); visibility.append(el('legend', 'Visibility')); parent.append(visibility);
+  const visibility = el('fieldset'); visibility.append(el('legend', 'Visibility')); visibility.dataset.inspectorGroup = 'bindings'; parent.append(visibility);
   const when = expressionControl(visibility, 'Visible when', metadata.conditions?.find(item => item.node === node)?.when);
   button(visibility, 'Apply visibility', () => change(m => { m.conditions = [...(m.conditions ?? []).filter(item => item.node !== node), { node, when: when() }]; }), error);
   if (metadata.conditions?.some(item => item.node === node)) button(visibility, 'Remove visibility', () => change(m => { m.conditions = m.conditions?.filter(item => item.node !== node); }), error);
-  const collection = el('fieldset'); collection.append(el('legend', 'Repeated records')); parent.append(collection);
+  const collection = el('fieldset'); collection.append(el('legend', 'Repeated records')); collection.dataset.inspectorGroup = 'bindings'; parent.append(collection);
   const existingRepeater = metadata.repeaters?.find(item => item.node === node);
   const rows = expressionControl(collection, 'Record collection', existingRepeater?.collection);
   const itemName = textControl(collection, 'Record item name', existingRepeater?.item ?? 'record');
@@ -94,7 +98,7 @@ export function compositionAuthoring(parent: HTMLElement, options: AuthoringOpti
     change(m => { m.repeaters = [...(m.repeaters ?? []).filter(item => item.node !== node), declaration]; });
   }, error);
   if (existingRepeater) button(collection, 'Remove repeated records', () => change(m => { m.repeaters = m.repeaters?.filter(item => item.node !== node); }), error);
-  const events = el('fieldset'); events.append(el('legend', 'Event action')); parent.append(events);
+  const events = el('fieldset'); events.append(el('legend', 'Event action')); events.dataset.inspectorGroup = 'events'; parent.append(events);
   if (!options.events?.length) { events.append(el('p', 'No public event metadata is declared for this Component.')); return; }
   const draft = options.draft ?? {};
   const event = choice(events, 'Action event', options.events.map(v => [v, v]), draft.event); event.onchange = () => { draft.event = event.value; };
@@ -150,28 +154,141 @@ export function compositionAuthoring(parent: HTMLElement, options: AuthoringOpti
     button(row, `Remove ${declaration.event} action ${index + 1}`, () => change(m => { const item = m.events!.find(item => item.node === node && item.event === declaration.event)!; item.actions.splice(index, 1); if (!item.actions.length) m.events = m.events!.filter(other => other !== item); }), error);
   });
 }
-function queryControls(parent: HTMLElement, options: AuthoringOptions, save: (action: Extract<Action, { kind: 'service' }>) => void) {
+function stateControls(group: HTMLElement, options: AuthoringOptions, selected?: string) {
+  const {metadata,change,error}=options;
+  for (const [key, value] of Object.entries(metadata.state ?? {})) if (selected === undefined || selected === key)
+    valueControls(group, `State ${key}`, value, next => change(m => { m.state![key] = next; }));
+  if (selected) return;
+  const state = textControl(group, 'New local state');
+  const stateType = choice(group, 'New local state type', ['result', 'string', 'number', 'boolean', 'object', 'array'].map(value => [value, value]));
+  button(group, 'Declare local state', () => {
+    if (!/^[A-Za-z][\\w]*$/.test(state.value) || ['constructor', 'prototype', '__proto__'].includes(state.value) || Object.hasOwn(metadata.state ?? {}, state.value)) throw new Error('Choose a new local state name.');
+    change(m => { (m.state ??= {})[state.value] = stateType.value === 'object' ? {} : stateType.value === 'array' ? [] : stateType.value === 'number' ? 0 : stateType.value === 'boolean' ? false : stateType.value === 'string' ? '' : null; });
+  }, error);
+}
+type QueryAction = Extract<Action,{kind:'service'}>;
+function replaceQuery(options: AuthoringOptions, action: QueryAction, index?: number) {
+  options.change(metadata => {
+    const actions = [...(metadata.onLoad ?? [])];
+    if (index !== undefined) {
+      if (actions.some((other,i) => i !== index && other.kind === 'service' && other.resultState === action.resultState))
+        throw new Error('This result state already has a query.');
+      actions[index] = action;
+    } else if (options.organized && actions.some(other => other.kind === 'service' && other.resultState === action.resultState)) {
+      throw new Error('Select the existing query to edit this result state.');
+    } else {
+      metadata.onLoad = [...actions.filter(item => !(item.kind === 'service' && item.resultState === action.resultState)),action];
+      return;
+    }
+    metadata.onLoad = actions;
+  });
+}
+function pageConfiguration(parent: HTMLElement, options: AuthoringOptions) {
+  const {metadata,change,error}=options;
+  const selection = options.configuration ?? {};
+  const listPane = (label: string, area: string, create: () => void) => {
+    const pane = el('section'), head = el('header'), list = el('div'), details = el('div');
+    pane.className = 'page-configuration';
+    pane.dataset.authoringArea = area;
+    head.append(el('h3',label));
+    const command = button(head,'Create '+(area === 'data' ? 'query' : 'local state'),create,error);
+    head.append(iconAction(command,'plus',command.textContent!));
+    list.className = 'page-configuration-list';
+    pane.append(head,list,details);
+    parent.append(pane);
+    return {list,details};
+  };
+  const state = listPane('Local state','state',() => { selection.state=''; drawState(); });
+  const drawState = () => {
+    state.details.replaceChildren();
+    if (selection.state !== undefined) stateControls(state.details,options,selection.state);
+    else state.details.append(el('p','Select a declaration to edit or create a new one.'));
+    for (const item of state.list.querySelectorAll('button')) item.setAttribute('aria-pressed',String(item.textContent===selection.state));
+  };
+  for (const key of Object.keys(metadata.state ?? {})) button(state.list,key,() => {selection.state=key;drawState();},error);
+  drawState();
+  const queries = listPane('Dataset queries','data',() => { selection.query=-1;drawQuery(); });
+  const drawQuery = () => {
+    queries.details.replaceChildren();
+    if (selection.query === undefined) {
+      queries.details.append(el('p','Select a query to inspect or create a new one.'));
+      return;
+    }
+    const index = selection.query;
+    const current = metadata.onLoad?.[index];
+    if (current && current.kind !== 'service') return;
+    if (current && !editableQuery(current)) {
+      queries.details.append(el('p','This query uses advanced options. Edit its definition in Source.'));
+    } else queryControls(queries.details,options,action => {
+      replaceQuery(options,action,index < 0 ? undefined : index);
+      if (index<0) selection.query = (metadata.onLoad ?? []).length;
+    },current);
+    if (current) {
+      const remove = button(queries.details,'Remove query',() => {
+        selection.query=undefined;
+        change(m => {m.onLoad = m.onLoad?.filter((_,i) => i !== index);});
+      },error);
+      queries.details.prepend(iconAction(remove,'close','Remove selected query'));
+    }
+    for (const item of queries.list.querySelectorAll('button')) item.setAttribute('aria-pressed',String(item.dataset.queryIndex===String(index)));
+  };
+  (metadata.onLoad ?? []).forEach((action,i) => {
+    if (action.kind === 'service' && action.resultState) {
+      const item=button(queries.list,action.resultState,() => {selection.query=i;drawQuery();},error);
+      item.dataset.queryIndex=String(i);
+    }
+  });
+  drawQuery();
+}
+function queryInput(action?: QueryAction) {
+  return action?.input && typeof action.input === 'object' && 'literal' in action.input &&
+    action.input.literal && typeof action.input.literal === 'object' && !Array.isArray(action.input.literal)
+    ? action.input.literal as {datasetId?: string; limit?: number; offset?: number; orderBy?: Array<{field:string;direction:string}>} : undefined;
+}
+function editableQuery(action: QueryAction) {
+  const input = queryInput(action);
+  return action.reference === 'dataset.read' && input && Object.keys(input).every(key => ['datasetId','limit','offset','orderBy'].includes(key))
+    && (!input.orderBy || Array.isArray(input.orderBy) && input.orderBy.length <= 1 && input.orderBy.every(sort => sort.direction==='asc' && Object.keys(sort).length===2))
+    && Object.keys(action).every(key => ['kind','reference','input','resultState','filter','selection'].includes(key))
+    && (!action.filter || Object.keys(action.filter).length === 2)
+    && (!action.selection || Object.keys(action.selection).length === 2);
+}
+function queryControls(parent: HTMLElement, options: AuthoringOptions, save: (action: QueryAction) => void, existing?: QueryAction) {
   const draft = options.draft ??= {};
+  const preset = queryInput(existing);
   const datasets = (draft.datasets ?? []).filter(item => item.appliedSchema);
-  const dataset = choice(parent, 'Query Dataset', datasets.map(item => [item.appliedSchema!.dataset.id, item.name ?? item.appliedSchema!.dataset.name]));
+  const dataset = choice(parent, 'Query Dataset', datasets.map(item => [item.appliedSchema!.dataset.id, item.name ?? item.appliedSchema!.dataset.name]),preset?.datasetId);
   button(parent, 'Load applied query Datasets', async () => { draft.datasets = (await options.datasets()).filter(item => item.appliedSchema); options.refresh?.(); }, options.error);
-  const result = choice(parent, 'Query result state', Object.keys(options.metadata.state ?? {}).map(value => [value, value]));
-  const limit = textControl(parent, 'Query maximum records', '100'); limit.type = 'number'; limit.min = '1'; limit.max = '1000';
-  const offset = textControl(parent, 'Query offset', '0'); offset.type = 'number'; offset.min = '0';
+  if (preset?.datasetId && !datasets.some(item => item.appliedSchema!.dataset.id === preset.datasetId)) {
+    dataset.add(new Option('Previous Dataset is unavailable',preset.datasetId));
+    dataset.value = preset.datasetId;
+  }
+  const result = choice(parent, 'Query result state', Object.keys(options.metadata.state ?? {}).map(value => [value, value]),existing?.resultState);
+  if (existing?.resultState && !Object.hasOwn(options.metadata.state ?? {},existing.resultState)) {
+    result.add(new Option('Previous result state is unavailable',existing.resultState));
+    result.value = existing.resultState;
+  }
+  const limit = textControl(parent, 'Query maximum records', String(preset?.limit ?? 100)); limit.type = 'number'; limit.min = '1'; limit.max = '1000';
+  const offset = textControl(parent, 'Query offset', String(preset?.offset ?? 0)); offset.type = 'number'; offset.min = '0';
   const parameters = el('div'); parent.append(parameters);
   let filter: HTMLSelectElement, order: HTMLSelectElement, selected: HTMLSelectElement, filterValue: () => Expression;
-  const render = () => {
+  const render = (restore: boolean) => {
     parameters.replaceChildren();
     const fields = datasets.find(item => item.appliedSchema!.dataset.id === dataset.value)?.appliedSchema?.fields ?? [];
-    filter = choice(parameters, 'Equality filter field', [['', 'No filter'], ...fields.map(field => [field.key, field.key] as [string, string])]);
-    filterValue = expressionControl(parameters, 'Filter value', 'local.selectedId');
-    order = choice(parameters, 'Order by field', [['', 'Default order'], ...fields.map(field => [field.key, field.key] as [string, string])]);
-    selected = choice(parameters, 'Reconcile selected record state', [['', 'No selection reconciliation'], ...Object.keys(options.metadata.state ?? {}).map(value => [value, value] as [string, string])]);
-  }; dataset.onchange = render; render();
+    filter = choice(parameters, 'Equality filter field', [['', 'No filter'], ...fields.map(field => [field.key, field.key] as [string, string])],restore ? existing?.filter?.field : undefined);
+    filterValue = expressionControl(parameters, 'Filter value', restore ? existing?.filter?.value ?? 'local.selectedId' : 'local.selectedId');
+    order = choice(parameters, 'Order by field', [['', 'Default order'], ...fields.map(field => [field.key, field.key] as [string, string])],restore ? preset?.orderBy?.[0]?.field : undefined);
+    selected = choice(parameters, 'Reconcile selected record state', [['', 'No selection reconciliation'], ...Object.keys(options.metadata.state ?? {}).map(value => [value, value] as [string, string])],restore ? existing?.selection?.state : undefined);
+  }; dataset.onchange = () => render(false); render(true);
   button(parent, 'Save protected query', () => {
     const count = Number(limit.value), start = Number(offset.value);
     const schema = datasets.find(item => item.appliedSchema!.dataset.id === dataset.value)?.appliedSchema;
-    if (!schema || !result.value || !Number.isInteger(count) || count < 1 || count > 1000 || !Number.isInteger(start) || start < 0) throw new Error('Choose an applied Dataset, declared result state, limit 1–1000 and nonnegative offset.');
+    if (existing && dataset.value === preset?.datasetId && (!schema || existing.filter && !schema.fields.some(f => f.key === existing.filter!.field) ||
+        preset?.orderBy?.some(sort => !schema.fields.some(f => f.key === sort.field)) ||
+        existing.selection && !Object.hasOwn(options.metadata.state ?? {},existing.selection.state)))
+      throw new Error('Load the existing Dataset and resolve missing fields or state before saving this query.');
+    if (existing && !draft.datasets) throw new Error('Load the existing Dataset before editing this query.');
+    if (!schema || !Object.hasOwn(options.metadata.state ?? {},result.value) || !Number.isInteger(count) || count < 1 || count > 1000 || !Number.isInteger(start) || start < 0) throw new Error('Choose an applied Dataset, declared result state, limit 1–1000 and nonnegative offset.');
     const primary = schema.fields.filter(field => field.type === 'id');
     if (selected.value && (primary.length !== 1 || selected.value === result.value || filter.value)) throw new Error('Selection reconciliation requires an unfiltered list, a distinct selection state and one primary identity.');
     save({ kind: 'service', reference: 'dataset.read', resultState: result.value,

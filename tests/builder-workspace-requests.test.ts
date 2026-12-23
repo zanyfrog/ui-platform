@@ -6,7 +6,7 @@ vi.mock('../src/client/artifact-editor/session.js', () => ({
 }));
 import { workspaceRequest } from '../src/client/builder-workspace/requests.js';
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); session.valid = true; });
-const response = (status: number, value: unknown) => ({ status, ok: status === 200, json: async () => value });
+const response = (status: number, value: unknown) => ({ status, ok: status === 200, text: async () => JSON.stringify(value) });
 it('busy read admission retries under the original session and only returns an authorized response', async () => {
   vi.useFakeTimers();
   const fetch = vi.fn().mockResolvedValueOnce(response(503, { code: 'WORKSPACE_SOURCE_BUSY' })).mockResolvedValueOnce(response(200, { authorized: true }));

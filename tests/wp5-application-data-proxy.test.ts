@@ -103,6 +103,7 @@ it('routes Records eligibility through the authenticated development runtime to 
     const hostPort = (protectedServer.address() as { port: number }).port;
     const runtime = new DevelopmentApplicationRuntime(undefined, policyStore, {
       byKey: (value: string) => value === appId ? { applicationId: appId } : undefined,
+      provisioning: { resolve: (value: string) => value === appId ? { applicationId: appId } : undefined },
     } as never, {
       currentUser: (request: IncomingMessage) => request.headers.cookie === 'fixture-session=active' ? userId
         : request.headers.cookie === 'fixture-session=second' ? otherUser : null,
@@ -130,6 +131,32 @@ it('routes Records eligibility through the authenticated development runtime to 
     expect((await post({ ...body, datasetId: 'foreign-dataset' })).status).toBe(503);
     expect((await post(body, {}, 'foreign-app')).status).toBe(503);
     expect((await post({ ...body, fieldIds: ['x'.repeat(8192)] })).status).toBe(503);
+
+    const preview = 'http://127.0.0.1:58761';
+    let validSavedRevision = true;
+    runtime.allowPreview(appId, preview, { datasetId, async admit(request) {
+      return validSavedRevision && request.headers.cookie === 'fixture-session=active' &&
+        request.headers.referer === preview + '/saved-route';
+    } });
+    const previewRequest = (intent: unknown, area = 'queries', headers: Record<string, string> = {}) =>
+      fetch('http://127.0.0.1:' + appPort + '/api/apps/' + appId + '/application-data/' + area, {
+        method: 'POST', headers: { origin: preview, referer: preview + '/saved-route',
+          cookie: 'fixture-session=active', ...headers }, body: JSON.stringify(intent),
+      });
+    const expectedQuery = { datasetId, select: ['id', 'flag'] };
+    const watchedRows = readdirSync(applied.paths.ormData).filter(name => name.endsWith('.json')).sort();
+    expect(watchedRows.length).toBeGreaterThan(0);
+    const priorRowBytes = watchedRows.map(name => readFileSync(join(applied.paths.ormData, name)));
+    const previewRows = await previewRequest(expectedQuery);
+    expect(previewRows.status, await previewRows.clone().text()).toBe(200);
+    expect(await previewRows.json()).toEqual([{ id: 'open', flag: false }, { id: 'locked', flag: true }]);
+    expect((await previewRequest({ ...expectedQuery, datasetId: 'foreign-dataset' })).status).toBe(403);
+    expect((await previewRequest(expectedQuery, 'queries', { referer: preview + '/different-page' })).status).toBe(403);
+    expect((await previewRequest(expectedQuery, 'queries', { cookie: 'fixture-session=second' })).status).toBe(403);
+    expect((await previewRequest({ datasetId, operation: 'update', records: [{ id: 'open', flag: true }] }, 'operations')).status).toBe(403);
+    validSavedRevision = false;
+    expect((await previewRequest(expectedQuery)).status).toBe(403);
+    expect(watchedRows.map(name => readFileSync(join(applied.paths.ormData, name)))).toEqual(priorRowBytes);
 
     const makeClient = (session: string) => new ApplicationDataClient(createSessionApplicationDataTransport({
       endpoint: 'http://127.0.0.1:' + appPort + '/api/apps/' + appId + '/application-data',

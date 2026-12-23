@@ -1,0 +1,1 @@
+declare module '@ui-base/icons' { export function registerMtIcon(name: string, svg: string): void; }

@@ -21,7 +21,7 @@ it('retains physical 0.5.1 Card/Panel compatibility and refuses the preexisting 
 });
 it('admits exact physical UI and Forms packages and rejects missing, duplicated, or substituted modules', async () => {
  const root=await mkdtemp(path.join(tmpdir(),'stage1-native-'));roots.push(root);
- for(const [folder,name,count] of [['ui-base-ui','@ui-base/ui',3],['ui-base-forms',nativeFormsName,6]] as const){
+ for(const [folder,name,count] of [['ui-base-ui','@ui-base/ui',4],['ui-base-forms',nativeFormsName,6]] as const){
   const installed=path.join(root,'node_modules',name);await mkdir(path.dirname(installed),{recursive:true});await cp(path.join(owner,folder),installed,{recursive:true});
   const entry=await nativeUiBaseEntry(root,{enabled:true,version:folder==='ui-base-ui'?'^0.5.2':'^0.1.1',resolution:'platform-only'},name);
   expect(entry?.components).toHaveLength(count);expect(entry?.resolved).toBe(true);

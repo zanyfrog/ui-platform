@@ -43,6 +43,11 @@ export interface DiscoveredApp {
   } | null;
 }
 
+export interface ApplicationSummary extends Pick<DiscoveredApp, 'key' | 'name' | 'appId' | 'status' | 'template' | 'templateVersion' | 'valid'> {
+  issueCount: number;
+  managerActions?: { preview: boolean; remove: boolean; editSettings: boolean };
+}
+
 export type BuilderSupport = 'supported' | 'partial' | 'code-managed';
 
 export interface BuilderTreeNode {

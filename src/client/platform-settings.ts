@@ -55,7 +55,7 @@ async function stream(binding: ReturnType<typeof createEditorSessionBinding>, he
     setTimeout(() => { if (started === generation) void connect(); }, 1000);
   }
 }
-export async function startPlatformSettings() {
+export async function startPlatformSettings(statusTarget: HTMLElement = document.body) {
   let revision = editorSessionSnapshot()?.revision;
   subscribeEditorSession(() => {
     const next = editorSessionSnapshot()?.revision;
@@ -63,10 +63,10 @@ export async function startPlatformSettings() {
   });
   await connect();
   const banner = document.createElement('p'); banner.setAttribute('role', 'status'); banner.dataset.platformSettingsProblem = '';
-  const show = () => { banner.textContent = snapshot?.problem ?? ''; banner.hidden = !snapshot?.problem; }; listeners.add(show); show(); document.body.prepend(banner);
+  const show = () => { banner.textContent = snapshot?.problem ?? ''; banner.hidden = !snapshot?.problem; }; listeners.add(show); show(); statusTarget.prepend(banner);
 }
 export function mountPlatformSettings(target: HTMLElement) {
-  target.innerHTML = '<section class="panel stack"><h2>Settings → Editor → Autosave</h2><p>Delay is the inactivity period before a save is attempted.</p><form><label><input type="checkbox" name="enabled"> Enable autosave</label><label>Delay in seconds <input name="delay" type="text" inputmode="decimal" aria-label="Autosave delay in seconds"></label><p>0.10–60.00 seconds, in increments of 0.01 seconds.</p><button type="submit">Save settings</button><button type="button" data-reload>Reload settings</button><p role="status"></p></form></section>';
+  target.innerHTML = '<section class="panel stack"><h2>Platform Settings → Editor → Autosave</h2><p>Delay is the inactivity period before a save is attempted.</p><form><label><input type="checkbox" name="enabled"> Enable autosave</label><label>Delay in seconds <input name="delay" type="text" inputmode="decimal" aria-label="Autosave delay in seconds"></label><p>0.10–60.00 seconds, in increments of 0.01 seconds.</p><button type="submit">Save settings</button><button type="button" data-reload>Reload settings</button><p role="status"></p></form></section>';
   const form = target.querySelector('form')!, enabled = form.elements.namedItem('enabled') as HTMLInputElement, delay = form.elements.namedItem('delay') as HTMLInputElement, status = form.querySelector('[role=status]')!;
   let base: PlatformSettingsSnapshot | undefined, dirty = false;
   const show = () => {
@@ -74,7 +74,7 @@ export function mountPlatformSettings(target: HTMLElement) {
     if (!dirty) { base = snapshot; enabled.checked = snapshot?.settings.editor.autosave.enabled ?? false; delay.value = ((snapshot?.settings.editor.autosave.delayMs ?? 2000) / 1000).toFixed(2); }
     const blocked = !snapshot?.canModify || snapshot.source === 'fallback';
     enabled.disabled = delay.disabled = blocked; form.querySelector<HTMLButtonElement>('[type=submit]')!.disabled = blocked;
-    status.textContent = snapshot?.problem ?? (dirty && base?.revision !== snapshot?.revision ? 'Settings changed elsewhere. Reload before saving; your input is retained.' : snapshot?.canModify ? 'Platform-wide settings. Save Now is available in editors when autosave is disabled.' : 'Only Platform administrators may modify settings.');
+    status.textContent = snapshot?.problem ?? (dirty && base?.revision !== snapshot?.revision ? 'Settings changed elsewhere. Reload before saving; your input is retained.' : snapshot?.canModify ? 'Platform-wide settings. Save Now is available in editors when autosave is disabled.' : 'Read-only. Platform administrators can modify these settings.');
   };
   form.oninput = () => { dirty = true; };
   form.querySelector<HTMLButtonElement>('[data-reload]')!.onclick = () => { dirty = false; show(); };

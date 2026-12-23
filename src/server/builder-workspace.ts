@@ -1,4 +1,6 @@
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { listBuilderPages, readBuilderPage } from './builder-page-read.js';
 import { readdir } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AuthorizedWorkspaceArtifact, WorkspaceArtifact, WorkspaceIdentity } from '../shared/builder-workspace.js';
@@ -25,26 +27,71 @@ export function createBuilderWorkspaceHandler(identity: V1DevelopmentIdentity, s
   return async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
     const url = new URL(req.url ?? '/', 'http://localhost'), parts = url.pathname.split('/').filter(Boolean);
     if (parts[0] !== 'api' || parts[1] !== 'apps' || parts[3] !== 'builder-workspace') return false;
-    const send = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(value));
+    // Local disposable request diagnostics only. Timing values contain no identities or source.
+    const timed = process.env.UI_PLATFORM_LOCAL_V1 === '1';
+    const requestStarted = performance.now();
+    const requestId = timed ? randomUUID() : undefined;
+    const timings = new Map<string,number>();
+    const record = (name: string, start: number) => { if (timed) timings.set(name,performance.now() - start); };
+    const send = (status: number, value: unknown) => {
+      const start = performance.now(), body = JSON.stringify(value);
+      record('serialize',start);
+      const headers: Record<string,string> = { 'content-type': 'application/json', 'cache-control': 'no-store' };
+      record('total',requestStarted);
+      if (requestId) headers['x-uip-request-id'] = requestId;
+      if (timed) headers['server-timing'] = [...timings].map(([name,ms]) => name+';dur='+ms.toFixed(2)).join(', ');
+      res.writeHead(status,headers).end(body);
+    };
     try {
       if (process.env.NODE_ENV !== 'development' || (!promotionRehearsal && !import.meta.url.endsWith('.ts'))) throw new Error('WORKSPACE_DEVELOPMENT_ONLY');
+      const admission = performance.now();
       security.workspacePrincipal(req, req.method === 'POST');
+      record('session-admission',admission);
+      const requestBodyStarted=performance.now();
+      const targetedPage=req.method==='POST' && parts.length===5 && parts[4]==='page';
+      let pageTarget: Parameters<typeof readBuilderPage>[2] | undefined;
+      if (targetedPage) {
+        let text='';
+        for await (const chunk of req) { text += chunk; if (text.length>16000) throw new Error('WORKSPACE_REQUEST_INVALID'); }
+        pageTarget=JSON.parse(text);
+        record('request-body',requestBodyStarted);
+      }
+      const lockQueued = performance.now();
       return await withApplicationMutation(appPath(decodeURIComponent(parts[2])), async () => {
+      record('graph-lock',lockQueued);
+      if (req.method==='GET' && parts.length===5 && parts[4]==='pages') {
+        send(200,await listBuilderPages(req,decodeURIComponent(parts[2]),identity,security,record));
+        return true;
+      }
+      if (targetedPage) {
+        send(200,await readBuilderPage(req,decodeURIComponent(parts[2]),pageTarget!,identity,security,record));
+        return true;
+      }
+      const graphStart = performance.now();
       const policyDigest = identity.policyDigest();
+      const appStarted = performance.now();
       const key = decodeURIComponent(parts[2]), app = await getApp(key);
+      record('application-retrieval',appStarted);
       if (!(key === V1_FIXTURE_APPLICATION_KEY && app.appId === V1_FIXTURE_APPLICATION_ID) && identity.registeredApplication(key) !== app.appId) throw new Error('WORKSPACE_OWNER_DENIED');
       const permitted = async (permissionId: string, kind: 'application' | 'page' | 'artifact' | 'system', id = app.appId) => identity.authorize(req, permissionId,
         kind === 'system' ? { authorityId: V1_AUTHORITY_ID, applicationId: null, kind, id: 'platform' } :
           { authorityId: V1_AUTHORITY_ID, applicationId: app.appId, kind, id, ...(kind === 'application' ? {} : { parentId: app.appId }) });
+      const authorizationStarted = performance.now();
       const [pages, presentation, components, automation, packages] = await Promise.all([
         permitted('ui.page.view', 'page', 'pages'), permitted('ui.presentation.view', 'artifact', 'presentation'), permitted('ui.application.view', 'application'),
         permitted('ui.platform.automation.admin', 'system'), permitted('ui.package.view', 'artifact', 'packages'),
       ]);
+      record('scoped-authorization',authorizationStarted);
       const validating = req.method === 'GET' && parts.length === 5 && parts[4] === 'validate';
       const visualReadOptions = { recovery: 'refuse' as const };
       const graphRevision = validating && presentation ? await compositionChecksum(appPath(key), visualReadOptions).catch(() => undefined) : undefined;
+      const componentCatalogStart = performance.now();
       const catalog = pages || presentation || components || packages ? await discoverComponents(key) : [];
-      const visual = pages || presentation || components ? await visualWorkspace(key, catalog, visualReadOptions) : { pages: [], shells: [], components: [], packages: [] };
+      record('component-catalog',componentCatalogStart);
+      const visualStart = performance.now();
+      const visual = pages || presentation || components ? await visualWorkspace(key, catalog, visualReadOptions,
+        timed ? (start => record('page-bundles',start)) : undefined) : { pages: [], shells: [], components: [], packages: [] };
+      record('visual-bundles',visualStart);
       // Filter source before it crosses the API. Dependencies remain subject to their own read permission.
       const visiblePages = [];
       for (const bundle of visual.pages) if (pages || bundle.metadata?.artifactId && await permitted('ui.page.view', 'page', bundle.metadata.artifactId)) visiblePages.push(bundle);
@@ -64,7 +111,31 @@ export function createBuilderWorkspaceHandler(identity: V1DevelopmentIdentity, s
         add(kind === 'component' ? { kind: 'platform', id: V1_AUTHORITY_ID } : { kind: 'application', id: app.appId }, 'visual', bundle.metadata?.artifactId,
           bundle.locator, group, kind, bundle.metadata?.displayName ?? 'Visual source needing repair', editable, async () => ({ visual: visualContext }), bundle.metadata?.componentId);
       }
-      const genericDiscovery = await security.workspaceArtifactDiscovery(req, key), generic = genericDiscovery.artifacts;
+      const genericStart = performance.now();
+      let genericDiscovery: Awaited<ReturnType<ArtifactEditorSecurity['workspaceArtifactDiscovery']>>;
+      try {
+        genericDiscovery = await security.workspaceArtifactDiscovery(req, key);
+      } catch (error) {
+        const systemError = error instanceof Error ? error as NodeJS.ErrnoException : undefined;
+        if (timed && systemError?.syscall === 'link') {
+          console.info(JSON.stringify({requestId, phase: 'generic-artifact-discovery', code: systemError.code, syscall: 'link'}));
+        }
+        const publicationUnavailable = systemError?.syscall === 'link' &&
+          ['EPERM', 'EACCES', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'EBUSY'].includes(systemError.code ?? '');
+        if (!publicationUnavailable || req.method !== 'GET' || parts.length !== 4 || !components) throw error;
+
+        // Report only application-wide source availability, after rechecking the same authority.
+        security.workspacePrincipal(req);
+        const currentApp = await application(key);
+        const registered = key === V1_FIXTURE_APPLICATION_KEY && currentApp.appId === V1_FIXTURE_APPLICATION_ID ||
+          identity.registeredApplication(key) === currentApp.appId;
+        if (currentApp.appId !== app.appId || !registered || !(await permitted('ui.application.view', 'application'))) throw error;
+        security.workspacePrincipal(req);
+        if (identity.policyDigest() !== policyDigest) throw error;
+        send(503, { code: 'WORKSPACE_SOURCE_UNAVAILABLE', error: 'Workspace discovery is unavailable because the source could not be verified.' });
+        return true;
+      }
+      const generic = genericDiscovery.artifacts;
       if (!genericDiscovery.complete) incompleteAccess = true;
       if (!pages && !presentation && !components && !automation && !packages && !generic.length) throw new Error('WORKSPACE_TARGET_DENIED');
       for (const entry of generic) {
@@ -78,6 +149,8 @@ export function createBuilderWorkspaceHandler(identity: V1DevelopmentIdentity, s
           kind === 'dataset' || kind === 'schema' ? 'Datasets' : kind === 'workflow' ? 'Workflows' : kind === 'trigger' ? 'Triggers' : 'Other artifacts', kind,
           entry.name ?? 'Artifact needing repair', artifact.capabilities.edit, async () => ({ generic: artifact }));
       }
+      record('generic-artifacts',genericStart);
+      const compositionStart = performance.now();
       if (presentation) {
         const composition = await compositionWorkspace(key, catalog, undefined, visualReadOptions).catch(() => null);
         capturedComposition = composition;
@@ -102,6 +175,7 @@ export function createBuilderWorkspaceHandler(identity: V1DevelopmentIdentity, s
             async () => ({ source: await readCompositionSource(key, locator) }));
         }
       }
+      record('composition',compositionStart);
       if (automation) for (const kind of ['workflow', 'trigger'] as const) {
         const store = new AutomationStore(path.join(platformRoot, `${kind}s`), kind);
         for (const bundle of await store.list()) {
@@ -120,6 +194,7 @@ export function createBuilderWorkspaceHandler(identity: V1DevelopmentIdentity, s
       const unique = new Map<string, typeof records>();
       for (const item of records) { const id = workspaceIdentityKey(item.summary.identity); unique.set(id, [...unique.get(id) ?? [], item]); }
       const valid = [...unique.values()].filter(items => items.length === 1).map(items => items[0]);
+      record('workspace-reconstruction',graphStart);
       security.workspacePrincipal(req, req.method === 'POST');
       if (identity.policyDigest() !== policyDigest) throw new Error('WORKSPACE_AUTHORITY_CHANGED');
       if (req.method === 'GET' && parts.length === 4) { send(200, valid.map(item => item.summary)); return true; }

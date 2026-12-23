@@ -6,6 +6,8 @@ export interface ApplicationDataProxyConfig { enabled: boolean; environment: str
   selectTarget?: (path: string, intent: unknown) => { hostUrl: string; trustedUiServerKey: string };
   /** Trusted host adapter may narrow intent; it cannot supply actor or grants. */
   prepareIntent?: (path: string, intent: unknown) => unknown;
+  /** Admission bound to a saved normal Preview, after parsing its bounded intent. */
+  admitIntent?: (path: string, intent: unknown) => Promise<boolean>;
   v1Identity?: { resolveUser(request: IncomingMessage): string | null; trustedUiServerKey: string;
     applicationId: string; authorityId: string; policyDigest(): string; origins: string[] } }
 
@@ -50,7 +52,12 @@ export function createApplicationDataProxy(config: ApplicationDataProxyConfig) {
       }
       const path = eligibility ? '/record-eligibility' : url.pathname.endsWith('/queries') ? '/queries' : url.pathname.endsWith('/workflows') ? '/workflows' : '/operations';
       const body = Buffer.concat(chunks);
-      const intent = config.selectTarget || config.prepareIntent ? JSON.parse(body.toString('utf8')) : undefined;
+      const intent = config.selectTarget || config.prepareIntent || config.admitIntent ? JSON.parse(body.toString('utf8')) : undefined;
+      if (config.admitIntent && !await config.admitIntent(path, intent)) {
+        response.writeHead(403, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+          .end(JSON.stringify({ code: 'DEVELOPMENT_SAVED_PREVIEW_DENIED' }));
+        return true;
+      }
       const selected = config.selectTarget?.(path, intent);
       const destination = selected ? new URL(selected.hostUrl) : target!;
       if (destination.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(destination.hostname) ||

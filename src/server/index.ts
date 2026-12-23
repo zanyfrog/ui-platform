@@ -1,12 +1,15 @@
-import { createVisualPage, updateVisualPage, deleteVisualPage } from './page-management.js';
+import { createVisualPage, updateVisualPage, deleteVisualPage, resolveVisualPage } from './page-management.js';
 import { createCliReadonly } from './cli-readonly.js';
 import http from 'node:http';
+import { LocalV1SiteCatalog } from './local-v1-site-catalog.js';
+import { adminAnchor } from '@ui-platform/i-am/administration';
+import { developmentSecurityScopes } from './v1-security-administration.js';
 import { isolatedPreviewCode, visualPreviewRevision } from './visual-preview.js';
 import { createReadStream } from 'node:fs';
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { discoverApps, createApp, getApp, saveSettings, appPath, readApplicationOwnerId } from './applications.js';
+import { discoverApps, discoverApplicationSummaries, getApplicationSummary, createApp, getApp, saveSettings, appPath, readApplicationOwnerId } from './applications.js';
 import { discoverTemplates, getTemplate } from './templates.js';
 import { moveToOsTrash } from './trash.js';
 import { ensurePreview, stopAllPreviews, stopPreview } from './preview.js';
@@ -66,6 +69,14 @@ if (compiledOptIn && (sourceRuntime || !v1Enabled || !managedPromotion || proces
     process.env.UI_PLATFORM_WP5_APPLICATION_DATA === '1')) throw new Error('COMPILED_PROMOTION_REHEARSAL_INVALID');
 const rehearsal = compiledOptIn ? await (await import('./compiled-promotion-mode.js')).prepareCompiledPromotionRehearsal(
   managedPromotion!, port, { apps: appsDir, runtime: runtimeDir, policy: v1PolicyStorePath, assets: path.join(platformRoot, 'dist') }) : undefined;
+const localV1Enabled = process.env.UI_PLATFORM_LOCAL_V1 === '1';
+if (localV1Enabled && (!builderWp0Enabled || rehearsal || managedPromotion || promotionFixture ||
+    !process.env.UI_APPS_DIR || !process.env.UI_RUNTIME_DIR ||
+    appsDir === runtimeDir || path.dirname(appsDir) !== path.dirname(runtimeDir))) throw new Error('LOCAL_V1_CONFIGURATION_INVALID');
+const localV1 = localV1Enabled
+  ? await LocalV1SiteCatalog.open(runtimeDir, appsDir, process.env.UI_PLATFORM_LOCAL_V1_INITIALIZE === '1',
+    { applicationKey: V1_FIXTURE_APPLICATION_KEY, applicationId: V1_FIXTURE_APPLICATION_ID })
+  : undefined;
 const developmentApplications = builderWp0Enabled || rehearsal ? new DevelopmentApplicationRegistry(path.join(runtimeDir, 'development-applications.sqlite'), appsDir) : undefined;
 const datasetsRoot = path.join(runtimeDir, 'builder-datasets');
 const datasetScopeResources = developmentApplications && developmentDatasetResourceAuthority(datasetsRoot, developmentApplications);
@@ -282,7 +293,33 @@ function appInfoPayload(req: http.IncomingMessage, url: URL, app: Awaited<Return
 await mkdir(path.join(runtimeDir, 'exports'), { recursive: true });
 const v1Exports = new Map<string, { userId: string; applicationId: string; expires: number }>();
 
-const cliReadonly = v1Identity && developmentRuntime && developmentApplications ? createCliReadonly(v1Identity, developmentRuntime, developmentApplications, discoverApps) : undefined;
+async function listLocalApplications(): Promise<Awaited<ReturnType<typeof getApp>>[]>;
+async function listLocalApplications(summary: true, selected?: string): Promise<Awaited<ReturnType<typeof getApplicationSummary>>[]>;
+async function listLocalApplications(summary = false, selected?: string) {
+  if (!localV1) return summary ? discoverApplicationSummaries() : discoverApps();
+  const apps = [];
+  for (const key of await localV1.activeKeys()) {
+    if (selected && key !== selected) continue;
+    const site = await localV1.find(key);
+    if (site?.phase === 'active' && developmentApplications?.byKey(key)?.applicationId === site.applicationId) {
+      await localV1.manifestOwner(site);
+      apps.push(await (summary ? getApplicationSummary(key) : getApp(key)));
+    }
+  }
+  return apps;
+};
+async function withManagerActions(req: Parameters<NonNullable<typeof v1Identity>['authorize']>[0], app: Awaited<ReturnType<typeof getApplicationSummary>>) {
+  if (!v1Identity) return app;
+  const path = '/api/apps/' + encodeURIComponent(app.key);
+  const preview = managementCheck('POST', path + '/preview', app.appId)!;
+  const remove = managementCheck('DELETE', path, app.appId)!;
+  // Preview and Settings currently share the same Application edit admission.
+  const canEdit = await v1Identity.authorize(req, preview.permissionId, preview.resource, false);
+  return { ...app, managerActions: { preview: canEdit, editSettings: canEdit,
+    remove: await v1Identity.authorize(req, remove.permissionId, remove.resource, false),
+  } };
+}
+const cliReadonly = v1Identity && developmentRuntime && developmentApplications ? createCliReadonly(v1Identity, developmentRuntime, developmentApplications, listLocalApplications) : undefined;
 const server = http.createServer(async (req, res) => {
   const acquisition = new AbortController();
   const abort = () => acquisition.abort(new Error('Graph request disconnected.'));
@@ -292,11 +329,73 @@ const server = http.createServer(async (req, res) => {
   const method = req.method ?? 'GET';
   const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
   const parts = url.pathname.split('/').filter(Boolean);
+  const manager = url.searchParams.get('manager') === 'true';
+  const selected = manager ? url.searchParams.get('selected') || undefined : undefined;
+  if (manager && method === 'GET' && url.pathname === '/api/apps') res.setHeader('cache-control', 'no-store');
   let admitManagement = async () => {};
   try {
     if (rehearsal) {
       if (await rehearsal.serve(req, res, url.pathname)) return;
       if (!rehearsal.accepts(method, url.pathname)) return json(res, 404, { code: 'COMPILED_PROMOTION_ROUTE_UNAVAILABLE' });
+    }
+    if (localV1 && v1Identity && developmentApplications) {
+      if (url.pathname === '/api/apps' && method === 'GET') {
+        if (!v1Identity.currentUser(req)) return json(res, 401, { code: 'V1_LOGIN_REQUIRED' });
+        const visible = [];
+        for (const app of await (manager ? listLocalApplications(true, selected) : listLocalApplications())) {
+          if (developmentApplications.byKey(app.key)?.applicationId === app.appId &&
+              await v1Identity.authorize(req, 'ui.application.view', {
+                authorityId: V1_AUTHORITY_ID, applicationId: app.appId, kind: 'application', id: app.appId,
+              })) visible.push(selected && 'issueCount' in app ? await withManagerActions(req, app) : app);
+        }
+        return json(res, 200, visible);
+      }
+      const cliId = parts[0] === 'api' && parts[1] === 'cli' ? url.searchParams.get('app') : null;
+      const automationId = url.pathname === '/api/automation/catalog' ? url.searchParams.get('applicationId') : null;
+      const appId = cliId ?? automationId;
+      const registeredById = appId ? developmentApplications.byApplicationId(appId) : undefined;
+      if (appId && !registeredById) return json(res, 403, { code: 'LOCAL_V1_SITE_DENIED' });
+      const key = parts[0] === 'api' && parts[1] === 'apps' && parts[2]
+        ? decodeURIComponent(parts[2])
+        : registeredById?.key ?? (url.pathname === '/api/events' ? url.searchParams.get('appKey') : null);
+      if (key !== null && key !== undefined) {
+        const site = await localV1.find(key);
+        const registration = developmentApplications.byKey(key);
+        const suppliedOwner = req.headers['x-editor-application-id'];
+        if (!site || registration?.applicationId !== site.applicationId || await localV1.manifestOwner(site) !== site.applicationId ||
+            suppliedOwner !== undefined && suppliedOwner !== site.applicationId) {
+          return json(res, 403, { code: 'LOCAL_V1_SITE_DENIED' });
+        }
+        if (site.phase === 'pending') {
+          const platformAdministrator = () => v1Identity.authorize(req, developmentSecurityConfiguration.platformAdministratorPermissionId,
+            { authorityId: V1_AUTHORITY_ID, applicationId: null, kind: 'system', id: 'platform' });
+          if (parts.length !== 4 || parts[3] !== 'onboarding' || !['GET', 'POST'].includes(method) ||
+              !await platformAdministrator()) {
+            return json(res, 403, { code: 'LOCAL_V1_ONBOARDING_REQUIRED' });
+          }
+          const verifyOnboarding = async () => {
+            if (!wp1Store || developmentApplications.byKey(key)?.applicationId !== site.applicationId) return false;
+            const revision = wp1Store.revision();
+            if (!await platformAdministrator()) return false;
+            const snapshot = wp1Store.snapshot();
+            return snapshot.revision === revision &&
+              !!adminAnchor(snapshot.documents.map(document => document.definition), site.applicationId,
+                V1_AUTHORITY_ID, new Date(), developmentSecurityScopes);
+          };
+          if (method === 'GET' && await verifyOnboarding()) {
+            await localV1.activate(site, verifyOnboarding);
+          } else if (method === 'POST') {
+            if (await v1Identity.handleAdministration(req, res)) {
+              if (res.statusCode === 200 && await verifyOnboarding()) {
+                try { await localV1.activate(site, verifyOnboarding); }
+                catch (error) { console.error('LOCAL_V1_ACTIVATION_PENDING', error); }
+              }
+              return;
+            }
+            return json(res, 403, { code: 'LOCAL_V1_ONBOARDING_REQUIRED' });
+          }
+        }
+      }
     }
     if (v1Identity && await v1Identity.handle(req, res)) return;
     if (cliReadonly && await cliReadonly(req, res)) return;
@@ -322,9 +421,9 @@ const server = http.createServer(async (req, res) => {
           return json(res, 403, { code: 'V1_ORIGIN_DENIED' });
         if (url.pathname === '/api/apps' && method === 'GET') {
           const visible = [];
-          for (const app of await discoverApps()) if ((app.key === V1_FIXTURE_APPLICATION_KEY && app.appId === V1_FIXTURE_APPLICATION_ID || v1Identity.registeredApplication(app.key) === app.appId) &&
+          for (const app of await (manager ? discoverApplicationSummaries() : discoverApps())) if ((!selected || app.key === selected) && (app.key === V1_FIXTURE_APPLICATION_KEY && app.appId === V1_FIXTURE_APPLICATION_ID || v1Identity.registeredApplication(app.key) === app.appId) &&
             await v1Identity.authorize(req, 'ui.application.view', { authorityId: 'ui-platform-development', applicationId: app.appId,
-              kind: 'application', id: app.appId })) visible.push(app);
+              kind: 'application', id: app.appId })) visible.push(selected && 'issueCount' in app ? await withManagerActions(req, app) : app);
           return json(res, 200, visible);
         }
         if (parts[1] === 'downloads' && method === 'GET' && parts[2]) {
@@ -344,6 +443,9 @@ const server = http.createServer(async (req, res) => {
           let check = managementCheck(method, url.pathname, applicationId);
           if (applicationId && parts[3] === 'visual-artifacts' && method === 'GET') check = { permissionId: 'ui.application.view', resource: { authorityId: V1_AUTHORITY_ID, applicationId, kind: 'application', id: applicationId } };
           if (applicationId && parts[3] === 'visual-pages' && url.searchParams.get('locator') && ['GET', 'PUT', 'DELETE'].includes(method) && check && !await v1Identity.authorize(req, check.permissionId, check.resource)) {
+            if (localV1 && !await v1Identity.authorize(req, 'ui.application.view', {
+              authorityId: V1_AUTHORITY_ID, applicationId, kind: 'application', id: applicationId,
+            })) return json(res, 403, { code: 'V1_PERMISSION_DENIED' });
             const page = await new VisualArtifactService(path.join(appPath(decodeURIComponent(parts[2])), 'src/pages'), 'page').read(url.searchParams.get('locator')!, { recovery: 'refuse' });
             if (page.metadata?.artifactId) check = { ...check, resource: { ...check.resource, id: page.metadata.artifactId } };
           }
@@ -413,10 +515,32 @@ const server = http.createServer(async (req, res) => {
       throw new Error('Unsupported automation request.');
     }
     if (url.pathname === '/api/templates' && method === 'GET') return json(res, 200, await discoverTemplates());
-    if (url.pathname === '/api/apps' && method === 'GET') return json(res, 200, await discoverApps());
+    if (url.pathname === '/api/apps' && method === 'GET') return json(res, 200, await (manager ? discoverApplicationSummaries() : discoverApps()));
     if (url.pathname === '/api/apps' && method === 'POST') {
       const admittedUser = v1Identity?.currentUser(req);
-      const application = await createApp(await body(req));
+      const input = await body(req);
+      if (localV1 && developmentApplications) {
+        if (!admittedUser) return json(res, 401, { code: 'V1_LOGIN_REQUIRED' });
+        if (!input || typeof input !== 'object' || Array.isArray(input) ||
+            typeof input.key !== 'string' || typeof input.name !== 'string' || !input.name.trim() ||
+            Object.keys(input).some(name => !['name', 'key', 'templateId'].includes(name)) ||
+            input.templateId !== undefined && typeof input.templateId !== 'string') {
+          return json(res, 422, { code: 'LOCAL_V1_CREATE_INPUT_INVALID' });
+        }
+        await admitManagement();
+        const site = await localV1.reserve(input.key.trim());
+        const application = await createApp(input, { applicationId: site.applicationId, admit: admitManagement, signal: acquisition.signal })
+          .catch(async error => {
+            // A published directory keeps its reservation for review even if creation reported a failure.
+            try { await localV1.discardUnpublished(site); }
+            catch (cause) { console.error('LOCAL_V1_CREATION_REVIEW_REQUIRED', cause); }
+            throw error;
+          });
+        await localV1.manifestOwner(site);
+        developmentApplications.registerCreated(application, admittedUser);
+        return json(res, 201, application);
+      }
+      const application = await createApp(input);
       if (developmentApplications) developmentApplications.registerCreated(application, admittedUser!);
       return json(res, 201, application);
     }
@@ -689,8 +813,68 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, await saveSettings(key, normal ? input.settings : input, normal ? input.expectedHash : undefined, async () => { if (normal && editorSecurity.enabled) editorSecurity.workspacePrincipal(req, true); await admitManagement(); }));
       }
       if (parts[3] === 'preview' && method === 'POST') {
-        const preview = await ensurePreview(key);
         const applicationId = v1Identity?.registeredApplication(key);
+        if (localV1 && v1Identity && developmentRuntime && applicationId) {
+          const input = await body(req);
+          if (!input || typeof input !== 'object' || Array.isArray(input) ||
+              Object.keys(input).some(field => !['pageId', 'savedHash', 'datasetId'].includes(field))) {
+            return json(res, 422, { code: 'LOCAL_V1_PREVIEW_CONTEXT_INVALID' });
+          }
+          if (!Object.keys(input).length) {
+            // The ordinary launcher can still open the application without activating protected Dataset transport.
+            return json(res, 200, await ensurePreview(key));
+          }
+          const { pageId, savedHash, datasetId } = input;
+          if (typeof pageId !== 'string' || !/^art_[a-z0-9_-]+$/i.test(pageId) ||
+              typeof savedHash !== 'string' || !/^[a-f0-9]{64}$/.test(savedHash) ||
+              typeof datasetId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/.test(datasetId)) {
+            return json(res, 422, { code: 'LOCAL_V1_PREVIEW_CONTEXT_INVALID' });
+          }
+          const selected = await resolveVisualPage(key, pageId);
+          const origin = new URL(String(req.headers.origin));
+          if (origin.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(origin.hostname)) {
+            return json(res, 403, { code: 'LOCAL_V1_PREVIEW_ORIGIN_DENIED' });
+          }
+          const route = selected.metadata?.route;
+          if (!route || !/^\/(?:[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*)?$/.test(route)) {
+            return json(res, 422, { code: 'LOCAL_V1_PREVIEW_ROUTE_UNSUPPORTED' });
+          }
+          const pageResource = { authorityId: V1_AUTHORITY_ID, applicationId, kind: 'page' as const, id: pageId, parentId: applicationId };
+          const pageAdmission = v1Identity.captureAdmission(req, 'ui.page.view', pageResource);
+          const stillSameSession = v1Identity.bindPreviewSession(req);
+          const sameRevision = async () => {
+            const site = await localV1.find(key);
+            if (site?.phase !== 'active' || site.applicationId !== applicationId || await localV1.manifestOwner(site) !== applicationId) return false;
+            const current = await resolveVisualPage(key, pageId);
+            if (current.locator !== selected.locator || current.hash !== savedHash || current.metadata?.route !== route ||
+                current.diagnostics.some(diagnostic => diagnostic.severity === 'error')) return false;
+            const composition = await compositionWorkspace(key, await discoverComponents(key), undefined, { recovery: 'refuse' });
+            const matches = composition?.routes.filter(item => item.path === route);
+            return matches?.length === 1 && matches[0]!.pageId === pageId;
+          };
+          const authorize = async () => { await admitManagement(); await pageAdmission(); };
+          await authorize();
+          if (!await sameRevision()) return json(res, 409, { code: 'LOCAL_V1_PREVIEW_SOURCE_STALE' });
+          const ready = await developmentRuntime.readiness(applicationId, req, datasetId);
+          if (!ready.ready) return json(res, 409, { code: 'LOCAL_V1_PREVIEW_DATASET_UNAVAILABLE', diagnostic: ready.diagnostic });
+          const preview = await ensurePreview(key);
+          await authorize();
+          if (!await sameRevision()) return json(res, 409, { code: 'LOCAL_V1_PREVIEW_SOURCE_STALE' });
+          const previewUrl = new URL(preview.url);
+          previewUrl.hostname = origin.hostname;
+          previewUrl.pathname = '/' + encodeURIComponent(key) + route;
+          const expectedReferrer = previewUrl.href;
+          developmentRuntime.allowPreview(applicationId, previewUrl.origin, {
+            datasetId,
+            async admit(request) {
+              if (request.headers.referer !== expectedReferrer || !stillSameSession(request)) return false;
+              await authorize();
+              return await sameRevision() && stillSameSession(request);
+            },
+          });
+          return json(res, 200, { ...preview, url: previewUrl.href, applicationId, pageId, savedHash, datasetId });
+        }
+        const preview = await ensurePreview(key);
         if (developmentRuntime && applicationId) {
           const browserOrigin = new URL(String(req.headers.origin));
           const previewUrl = new URL(preview.url); previewUrl.hostname = browserOrigin.hostname;

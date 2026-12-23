@@ -12,6 +12,7 @@ const admitted = [
   { tag: 'uib-card', id: 'cmp_platform_5d42b928-83bf-4b18-a4c0-48b06c2efa1', module: './src/layout/uib-card.js' },
   { tag: 'uib-panel', id: '@ui-base/ui:uib-panel', module: './src/layout/uib-panel.js' },
   { tag: 'uib-action-button', id: '@ui-base/ui:uib-action-button', module: './src/actions/uib-action-button.js' },
+  { tag: 'uib-heading', id: '@ui-base/ui:uib-heading', module: './src/content/uib-heading.js' },
 ] as const;
 export const nativeFormsName = '@ui-base/forms';
 const forms = ['form', 'textbox', 'number', 'checkbox', 'display-field', 'select'].map(name => ({

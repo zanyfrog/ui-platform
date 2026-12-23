@@ -1,3 +1,4 @@
+import { workspaceIdentityKey } from '../../shared/builder-workspace.js';
 import type { AuthorizedWorkspaceArtifact, WorkspaceTarget } from '../../shared/builder-workspace.js';
 import type { WorkspaceEditorAdapter, WorkspaceEditorState } from './coordinator.js';
 import { createEditorSessionBinding, editorSessionSnapshot, subscribeEditorSession } from '../artifact-editor/session.js';
@@ -7,14 +8,14 @@ import { mountEditorShell } from '../artifact-editor/shell.js';
 import { mountVisualEditor } from '../visual-artifacts/editor.js';
 import { mountCompositionManager } from '../visual-artifacts/composition-manager.js';
 import { mountAutomationEditor } from '../automation/editor.js';
-import { authorizeWorkspace } from './requests.js';
+import { authorizePage, authorizeWorkspace } from './requests.js';
 import { createVisualFormTransport } from '../artifact-editor/visual-form-transport.js';
 import { bindFormEditor } from '../artifact-editor/form-editor.js';
 import { sourceSaved } from '../artifact-editor/saved-source.js';
 
 /** Drafts remain inside their authoritative editors. This adapter holds only lifecycle and authority. */
 export async function mountWorkspaceEditor(initial: AuthorizedWorkspaceArtifact, changed: () => void,
-  related: (componentId: string) => void, close: () => void, createDataset?: (context: EditorRuntimeContext) => Promise<void>): Promise<WorkspaceEditorAdapter> {
+  related: (id: string, kind?: 'component' | 'shell') => void, close: () => void, createDataset?: (context: EditorRuntimeContext) => Promise<void>, onWorkspaceReadDenied?: () => void): Promise<WorkspaceEditorAdapter> {
   const element = document.createElement('article'); element.className = 'workspace-editor';
   element.setAttribute('aria-label', `${initial.kind} editor`);
   const originalSubject = editorSessionSnapshot()?.principal?.subjectId;
@@ -26,7 +27,7 @@ export async function mountWorkspaceEditor(initial: AuthorizedWorkspaceArtifact,
     disabledControls.clear();
     if (editable || artifact.generic) return;
     for (const control of element.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | HTMLButtonElement>('input, select, textarea, button')) {
-      if (control.matches('[data-nodes], [data-file], [data-preview], [data-recover], [data-reload], [data-root]') || control.textContent === 'Edit Definition') continue;
+      if (control.matches('[data-structure-select], [data-nodes], [data-file], [data-preview], [data-recover], [data-reload], [data-root]') || control.matches('[data-edit-definition]') || control.textContent === 'Edit Definition') continue;
       disabledControls.set(control, control.disabled); control.disabled = true;
     }
   }
@@ -95,7 +96,11 @@ export async function mountWorkspaceEditor(initial: AuthorizedWorkspaceArtifact,
       }
     }
     if (!mutation && (url.endsWith('/visual-artifacts') || url.endsWith('/composition'))) {
-      const next = await authorizeWorkspace(artifact.applicationKey, { identity: artifact.identity }); assertResponse();
+      const target = { identity:artifact.identity };
+      const next = artifact.pageRevision && url.endsWith('/visual-artifacts')
+        ? await authorizePage(artifact.applicationKey,target)
+        : await authorizeWorkspace(artifact.applicationKey,target);
+      assertResponse();
       artifact = next;
       const supplied = url.endsWith('/visual-artifacts') ? next.visual : next.composition;
       if (supplied !== undefined) return supplied as T;
@@ -122,7 +127,16 @@ export async function mountWorkspaceEditor(initial: AuthorizedWorkspaceArtifact,
       dispose = async () => { unsubscribe(); view.destroy(); await context.discard(); await context.dispose(); };
       focus = async (next, target) => { if (!context.hasCopy) await context.open(next.locator); if (!next.editable && context.snapshot?.artifact.capabilities.edit) context.suspend(); view.navigate(target.section, target.source); context.refreshPresentation(); };
     } else if (initial.visual) {
-      const editor = await mountVisualEditor(element, originalApp, { request, captureRequest, captureAssetRequest, applicationId: initial.applicationId, workspace: initial.visual,
+      const editor = await mountVisualEditor(element, originalApp, { request, captureRequest, captureAssetRequest, applicationId: initial.applicationId, workspace: initial.visual, focusedPageAuthority: !!initial.pageRevision, onWorkspaceReadDenied, canEdit: () => artifact.editable,
+        verifyCanvasAuthority: async signal => {
+          const original = artifact, requestBinding = binding;
+          requestBinding.assert();
+          const proof = await authorizePage(original.applicationKey,{ identity:original.identity },original.pageRevision,signal);
+          requestBinding.assert();
+          return !signal.aborted && !disposed && active && binding === requestBinding &&
+            proof.applicationId === original.applicationId && proof.locator === original.locator &&
+            proof.pageRevision !== undefined && workspaceIdentityKey(proof.identity) === workspaceIdentityKey(original.identity);
+        },
         savedCardContext: { get: () => {
           binding.assert(); const session = editorSessionSnapshot();
           if (disposed || !session?.principal || session.principal.subjectId !== originalSubject || artifact.applicationId !== initial.applicationId ||
@@ -132,7 +146,7 @@ export async function mountWorkspaceEditor(initial: AuthorizedWorkspaceArtifact,
         initial: { kind: initial.kind as 'page' | 'component' | 'shell', locator: initial.locator }, onDefinition: related, onStateChange: changed, applicationKey: () => artifact.applicationKey });
       state = editor.state; deactivate = editor.deactivate; suspend = editor.suspend; dispose = async () => editor.dispose();
       savedCardTarget = editor.savedCardTarget;
-      focus = async (next, target) => editor.focus(next.visual!, target);
+      focus = async (next, target) => editor.focus(next.visual!, target, next.unchanged);
     } else if (initial.generic) {
       const context = new EditorRuntimeContext(originalApp);
       const view = mountEditorShell(element, context, {}, undefined, { close }); const unsubscribe = context.subscribe(changed);
@@ -172,6 +186,13 @@ export async function mountWorkspaceEditor(initial: AuthorizedWorkspaceArtifact,
       try { binding.assert(); } catch { binding = createEditorSessionBinding(); }
       await binding.headers();
       controls(true); await focus(next, target); assert(); active = true; controls(next.editable);
+      element.querySelector('[data-component-access]')?.remove();
+      if (next.kind === 'component' && !next.editable) {
+        const note = document.createElement('p');
+        note.dataset.componentAccess = '';
+        note.textContent = 'Read-only Component definition. Page instance settings remain in the Page editor.';
+        element.prepend(note);
+      }
       element.querySelector('[data-workspace-navigation-note]')?.remove();
       const nodeMissing = target.node && ![...element.querySelectorAll<HTMLOptionElement>('[data-nodes] option')].some(option => option.value === target.node);
       if (target.field || target.step && !next.automation || nodeMissing || target.source && !next.generic?.files.some(file => file.path === target.source!.file) && target.source.file !== 'artifact.json') {

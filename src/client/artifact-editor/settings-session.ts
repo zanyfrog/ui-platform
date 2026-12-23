@@ -4,7 +4,7 @@ import { specializedTransport, type SourceRequest } from './specialized-transpor
 
 const sessions = new Map<string, { lifecycle: EditingLifecycle<Record<string, unknown>>; hash: string; saveRequest?: SourceRequest; transport: Awaited<ReturnType<typeof specializedTransport>>; views: Set<HTMLElement> }>();
 let protectedWindow = false;
-export async function settingsSession(app: DiscoveredApp, form: HTMLFormElement, read: () => Record<string, unknown>, apply: (value: Record<string, unknown>) => void) {
+export async function settingsSession(app: DiscoveredApp, form: HTMLFormElement, read: () => Record<string, unknown>, apply: (value: Record<string, unknown>) => void, canEdit = true) {
   let subject = 'local';
   if (import.meta.env.DEV) subject = (await import('./session.js')).editorSessionSnapshot()?.principal?.subjectId ?? 'local';
   const identity = `${subject}:${app.appId}:settings`;
@@ -29,6 +29,7 @@ export async function settingsSession(app: DiscoveredApp, form: HTMLFormElement,
     const button = document.createElement('button'); button.type = 'button'; button.textContent = action === 'save' ? 'Save Now' : action === 'undo' ? 'Undo' : 'Redo';
     button.onclick = () => { original.saveRequest = transport.capture(); if (action === 'save') { original.lifecycle.resume(); void original.lifecycle.flush(); } else original.lifecycle[action](); }; bar.append(button); return button;
   });
+  buttons.forEach(button => { button.hidden = !canEdit; });
   const reload = document.createElement('button'); reload.type = 'button'; reload.textContent = 'Reload source';
   reload.onclick = async () => {
     if (original.lifecycle.inFlight || original.lifecycle.dirty && !confirm('Discard local settings changes and reload authoritative source?')) return;
@@ -42,8 +43,8 @@ export async function settingsSession(app: DiscoveredApp, form: HTMLFormElement,
   bar.append(reload, recovery, status); form.prepend(bar);
   const show = () => { if (!form.isConnected) return; apply(original.lifecycle.current); const state = original.lifecycle; status.textContent = [editingStatus(state.state, state.dirty), state.failure, state.notice].filter(Boolean).join(' · '); buttons[0].disabled = !state.canUndo; buttons[1].disabled = !state.canRedo; buttons[2].disabled = state.state === 'conflict'; };
   const detach = original.lifecycle.subscribe(show); show();
-  const change = (event: Event) => { if (original.lifecycle.suspended) return; original.saveRequest = transport.capture(); original.lifecycle.edit(read(), (event.target as HTMLElement).closest<HTMLElement>('[data-setting]')?.dataset.setting); };
+  const change = (event: Event) => { if (!canEdit || original.lifecycle.suspended) return; original.saveRequest = transport.capture(); original.lifecycle.edit(read(), (event.target as HTMLElement).closest<HTMLElement>('[data-setting]')?.dataset.setting); };
   form.addEventListener('input', change); form.addEventListener('change', change);
   const observer = new MutationObserver(() => { if (!form.isConnected) { detach(); observer.disconnect(); original.views.delete(form); } }); observer.observe(document.body, { childList: true, subtree: true });
-  return { lifecycle: original.lifecycle, async flush() { original.saveRequest = transport.capture(); await original.lifecycle.flush(); return !original.lifecycle.dirty && original.lifecycle.state !== 'conflict' && original.lifecycle.state !== 'error'; } };
+  return { lifecycle: original.lifecycle, async flush() { if (!canEdit) return false; original.saveRequest = transport.capture(); await original.lifecycle.flush(); return !original.lifecycle.dirty && original.lifecycle.state !== 'conflict' && original.lifecycle.state !== 'error'; } };
 }

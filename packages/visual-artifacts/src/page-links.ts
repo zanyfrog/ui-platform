@@ -27,7 +27,7 @@ export function assertPageUnused(route: string, pages: ArtifactBundle[], locator
   const incoming = pages.filter(page => page.locator !== locator).flatMap(page => pageLinks(page.files.source).filter(link => link.href === route || !/[?#]/.test(link.href) && !pages.some(target => target.metadata?.route === link.href && target.metadata.route !== route) && !!matchCompositionRoute([{ pageId: locator, path: route }], link.href)).map(link => `${page.locator} (${link.node})`));
   if (incoming.length) throw new Error(`Page ${route} is referenced by: ${incoming.join(', ')}. Repair these links first.`);
 }
-export function validatePageLinks(previous: string, candidate: string, pages: ArtifactBundle[], options: { allowComposed?: boolean } = {}): void {
+export function validatePageLinks(previous: string, candidate: string, pages: Pick<ArtifactBundle, 'metadata' | 'diagnostics'>[], options: { allowComposed?: boolean } = {}): void {
   const old = new Map(pageLinks(previous).map(link => [link.node, link.href]));
   for (const link of pageLinks(candidate)) {
     if (old.get(link.node) === link.href) continue;

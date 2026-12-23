@@ -10,8 +10,10 @@ export interface WorkspaceArtifact {
   identity: WorkspaceIdentity; applicationKey: string; applicationId: string; locator: string;
   name: string; group: string; kind: string; editable: boolean; componentId?: string;
 }
+export type WorkspacePageLink = Pick<ArtifactBundle, 'locator' | 'metadata' | 'diagnostics'>;
 export interface AuthorizedWorkspaceArtifact extends WorkspaceArtifact {
-  visual?: { pages: ArtifactBundle[]; shells: ArtifactBundle[]; components: ArtifactBundle[]; packages: ComponentCatalogEntry[] };
+  visual?: { pages: ArtifactBundle[]; shells: ArtifactBundle[]; components: ArtifactBundle[]; packages: ComponentCatalogEntry[]; pageLinks?: WorkspacePageLink[] };
+  pageRevision?: string; unchanged?: boolean;
   generic?: EditorArtifactDto; automation?: AutomationBundle; composition?: CompositionDefinition;
   source?: { path: string; content: string; hash: string }; package?: ComponentCatalogEntry; legacy?: PageSourcePayload;
 }

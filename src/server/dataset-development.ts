@@ -38,6 +38,12 @@ export function connectionDatasetIds(persisted: unknown): string[] {
   return [...ids];
 }
 
+// Only servers built from a verified Dataset host receive the Local V1 loopback allowance.
+const datasetDevelopmentListeners = new WeakSet<Server>();
+export function isDatasetDevelopmentListener(server: object): boolean {
+  return datasetDevelopmentListeners.has(server as Server);
+}
+
 /** Development-only orchestration. Schema/activation/owner truth stays in Data Services. */
 export class DatasetDevelopment {
   private readonly hosts = new Map<string, { applicationId: string; datasetId: string; server: Server; host: ReturnType<typeof createBuilderDevelopmentHost> }>();
@@ -73,6 +79,7 @@ export class DatasetDevelopment {
       if (mutation) { let text = ''; for await (const chunk of req) { text += chunk; if (text.length > 65536) reject('DATASET_REQUEST_TOO_LARGE', 413); } input = JSON.parse(text || '{}'); }
       const allowedKeys = action === 'create' ? ['name'] : ['locator', 'expectedChecksum', 'confirmed',
         ...(action === 'assignment' ? ['ownerDatasetId', 'targetDatasetId', 'targetActiveField'] : []),
+        ...(action === 'connect' && process.env.UI_PLATFORM_LOCAL_V1 === '1' ? ['reconnect'] : []),
                 ...(action === 'migration/preview' || action === 'migration/apply' ? ['selectedDefault'] : []),
         ...(action === 'migration/apply' ? ['previewToken', 'mode', 'fillApproved'] : [])];
       if (Object.keys(input).some(k => !allowedKeys.includes(k)) || !['GET', 'POST'].includes(req.method ?? '')) reject('DATASET_REQUEST_INVALID', 400);
@@ -251,6 +258,8 @@ export class DatasetDevelopment {
         const persisted = await optionalJson<unknown>(connectionFile);
         // Legacy selection is connection metadata only; never republish or move its Dataset domain.
         const datasetIds = connectionDatasetIds(persisted);
+        if (action === 'connect' && input.reconnect !== undefined &&
+            (input.reconnect !== true || !datasetIds.includes(id))) reject('DATASET_RECONNECT_SELECTION_MISSING');
         if (action === 'apply' && !deployment) {
           await mkdir(directory, { recursive: true });
           // Exclusive durable intent survives interrupted application. Never reseed an incomplete domain.
@@ -271,14 +280,33 @@ export class DatasetDevelopment {
         if (!deployment) reject('DATASET_APPLY_REQUIRED');
         {
           if (deployment.config.pin.appId !== appId || deployment.config.pin.datasetId !== id) reject('DATASET_DEPLOYMENT_OWNER_INVALID');
+          if (process.env.UI_PLATFORM_LOCAL_V1 === '1') {
+            if (deployment.config.paths.policyStore !== this.options.policyStore ||
+                deployment.config.management?.registryFile !== this.options.registryFile ||
+                deployment.config.management?.applicationsRoot !== this.options.applicationsRoot) {
+              reject('DATASET_RECONNECT_CONFIGURATION_MISMATCH');
+            }
+            const domain = path.join(directory, 'domain');
+            const expected = { schemaPublications: 'publications', ormData: 'orm',
+              schemaApplicationState: 'state', resourceRegistry: 'resources.sqlite' } as const;
+            for (const [slot, leaf] of Object.entries(expected) as Array<[keyof typeof expected, string]>) {
+              const physical = path.join(domain, leaf);
+              if (deployment.config.paths[slot] !== physical || await realpath(physical).catch(() => '') !== physical) {
+                reject('DATASET_RECONNECT_CONFIGURATION_MISMATCH');
+              }
+            }
+            await inspectDevelopmentDataset(deployment.config, { readOnlyRegistry: true })
+              .catch(() => reject('DATASET_RECONNECT_APPLIED_PIN_UNAVAILABLE'));
+          }
           // Managed host startup is gated by the applied journal, independent of saved draft contents.
           const restored = await runDevelopmentSchemaTransition({
             deploymentFile, root: path.join(directory, 'domain'), appId, datasetId: id, applicationKey: key,
-            assertAuthority: assertSource, createHost, retireHost,
+            assertAuthority: assertSource, createHost, retireHost, verifyOnlyReconnect: process.env.UI_PLATFORM_LOCAL_V1 === '1',
           });
           deployment = restored.deployment;
           const { host } = restored;
           const server = createServer(host.handler);
+          datasetDevelopmentListeners.add(server);
           try {
             await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
             await assertSource();
@@ -289,7 +317,9 @@ export class DatasetDevelopment {
             if (!ready.ready) reject(ready.diagnostic ?? 'DATASET_CONNECTION_FAILED');
             this.hosts.set(hostKey, { applicationId: appId, datasetId: id, host, server });
             await assertSource();
-            await atomicJson(connectionFile, { version: 1, datasetIds: [...new Set([...datasetIds, id])] });
+            if (input.reconnect !== true) {
+              await atomicJson(connectionFile, { version: 1, datasetIds: [...new Set([...datasetIds, id])] });
+            }
           } catch (error) {
             this.options.runtime.disconnectManaged(appId, id); this.hosts.delete(hostKey); server.close(); await host.close(); throw error;
           }
@@ -302,7 +332,9 @@ export class DatasetDevelopment {
       }
       const failure = error as { status?: number; code?: string; message?: string };
       const code = failure.code ?? failure.message ?? 'DATASET_OPERATION_FAILED';
-      const reconnect = 'Reconnect the applied Dataset to recover the transition. If recovery still fails, have an administrator review the journal and staging evidence.';
+      const reconnect = code === 'DATASET_RECONNECT_RECOVERY_REQUIRED'
+        ? 'A prior transition requires independent recovery review before this Dataset can be reconnected.'
+        : 'Reconnect the applied Dataset to recover the transition. If recovery still fails, have an administrator review the journal and staging evidence.';
       const message = code.startsWith('V1_') || code === 'DATASET_AUTHORITY_DENIED'
         ? 'Your session or Dataset administration permission no longer authorizes this request.'
         : code.includes('RECOVERY_REQUIRED') || code.includes('JOURNAL_') || code.includes('STAGING_CONFLICT') ||

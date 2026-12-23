@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "artifactId": "art_ux11_overview",
+  "kind": "page",
+  "name": "overview",
+  "displayName": "Overview",
+  "route": "/overview",
+  "routeId": "route_ux11_overview",
+  "shellId": "art_ux11_builder_shell",
+  "bindings": [
+    {
+      "node": "site_name",
+      "target": "text",
+      "value": "context.applicationName"
+    }
+  ]
+}

@@ -7,6 +7,11 @@ import { V1_AUTHORITY_ID } from './v1-development-policy.js';
 import { createApplicationDataProxy } from './application-data-proxy.js';
 import type { ProtectedRead, TrustedDatasetExecution } from '@ui-platform/dataset-operations';
 
+interface SavedPreviewAdmission {
+  datasetId: string;
+  admit(req: IncomingMessage): Promise<boolean>;
+}
+
 export interface DevelopmentRuntimeConnection {
   applicationId: string; key: string; hostUrl: string; trustedUiServerKey: string;
   policyStore: string; datasetId: string; workflowIds: string[];
@@ -14,7 +19,7 @@ export interface DevelopmentRuntimeConnection {
 /** Local host configuration is outside Application source. It never registers
  * resources or grants policy; the protected host must independently bind the Dataset. */
 export class DevelopmentApplicationRuntime {
-  private readonly previewOrigins = new Map<string, Set<string>>();
+  private readonly previewOrigins = new Map<string, { origin: string; saved?: SavedPreviewAdmission }>();
   private readonly managed = new Map<string, DevelopmentRuntimeConnection>();
   connectManaged(config: DevelopmentRuntimeConnection) {
     this.validateConnection(config, config.applicationId);
@@ -31,10 +36,13 @@ export class DevelopmentApplicationRuntime {
   constructor(private readonly file: string | undefined, private readonly policyStore: string,
     private readonly registry: DevelopmentApplicationRegistry, private readonly identity: V1DevelopmentIdentity,
     private readonly origins: string[]) {}
-  allowPreview(applicationId: string, origin: string) {
+  allowPreview(applicationId: string, origin: string, saved?: SavedPreviewAdmission) {
     const url = new URL(origin);
     if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(url.hostname) || url.origin !== origin || !this.registry.provisioning.resolve(applicationId)) throw new Error('DEVELOPMENT_PREVIEW_ORIGIN_INVALID');
-    this.previewOrigins.set(applicationId, new Set([origin]));
+    if (this.origins.includes(origin) || [...this.previewOrigins].some(([owner, preview]) => owner !== applicationId && preview.origin === origin)) {
+      throw new Error('DEVELOPMENT_PREVIEW_ORIGIN_CONFLICT');
+    }
+    this.previewOrigins.set(applicationId, { origin, saved });
   }
   private validateConnection(config: DevelopmentRuntimeConnection, applicationId: string) {
     const host = new URL(config.hostUrl);
@@ -142,16 +150,32 @@ export class DevelopmentApplicationRuntime {
     if (!match) return false;
     try {
       const applicationId = this.registry.byKey(decodeURIComponent(match[1]!))?.applicationId;
+      const preview = applicationId ? this.previewOrigins.get(applicationId) : undefined;
+      const origin = req.headers.origin;
+      const previewRequest = !!preview && origin === preview.origin;
+      if (!origin || !this.origins.includes(origin) && !previewRequest) {
+        res.writeHead(403, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+          .end(JSON.stringify({ code: 'DEVELOPMENT_PREVIEW_ORIGIN_DENIED' }));
+        return true;
+      }
+      const saved = previewRequest ? preview?.saved : undefined;
       const configs = applicationId ? this.connections(applicationId) : [];
       const config = configs[0];
       if (!config) throw new Error('DEVELOPMENT_RUNTIME_REQUIRED');
-      const proxy = createApplicationDataProxy({ enabled: true, environment: 'development', selectTarget: (path, intent) => {
+      const proxy = createApplicationDataProxy({ enabled: true, environment: 'development',
+        admitIntent: saved ? async (route, intent) => {
+          const value = intent as { datasetId?: unknown } | null;
+          return route === '/queries' && value?.datasetId === saved.datasetId &&
+            this.previewOrigins.get(config.applicationId) === preview && await saved.admit(req).catch(() => false) &&
+            this.previewOrigins.get(config.applicationId) === preview;
+        } : undefined,
+        selectTarget: (path, intent) => {
           const selected = this.selectConnection(config.applicationId, path, intent);
           return { hostUrl: selected.hostUrl, trustedUiServerKey: selected.trustedUiServerKey };
         },
         v1Identity: { resolveUser: request => this.identity.currentUser(request), policyDigest: () => this.identity.policyDigest(),
           applicationId: config.applicationId, authorityId: V1_AUTHORITY_ID, trustedUiServerKey: config.trustedUiServerKey,
-          origins: [...this.origins, ...this.previewOrigins.get(config.applicationId) ?? []] } });
+          origins: [...this.origins, ...(preview ? [preview.origin] : [])] } });
       const original = req.url;
       req.url = `/api/application-data/${match[2]}${url.search}`;
       try { await proxy(req, res); } finally { req.url = original; }

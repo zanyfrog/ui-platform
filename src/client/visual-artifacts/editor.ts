@@ -1,3 +1,10 @@
+import '@ui-base/forms/textbox';
+import { createCanvasAdmission, canvasPageMatches } from './canvas-admission.js';
+import { placeManagedNode } from './placement.js';
+import { createAuthoringCanvas, type AuthoringSnapshot } from './authoring-canvas.js';
+import { WorkingCopySelection } from './working-copy-selection.js';
+import { traceBuilder } from '../builder-workspace/performance-trace.js';
+import { mountPageEditingLayout } from './page-editing-layout.js';
 import { isPageRootSection, removeNodeAttribute, removeManagedNode, insertNode, isWrapper, moveNode, duplicateSection, parseMetadata, parseSource, readNodeSettings, setNodeSetting, setNodeAttribute, setHeadingLevel, regions, recommendedRegionIds, legacyPackageSettingContracts } from '@ui-platform/visual-artifacts';
 import { chooseNamedValue } from './menu-controls.js';
 import { mainContentRegion } from './main-content.js';
@@ -6,6 +13,7 @@ import { appearanceControls, layoutControls } from './style-controls.js';
 import { chooseApplicationImage } from './image-selection.js';
 import { isPlainPageRoute, validatePageLinks } from '../../../packages/visual-artifacts/src/page-links.js';
 import { renderEditorProblems } from './editor-problems.js';
+import type { WorkspacePageLink } from '../../shared/builder-workspace.js';
 import type { ArtifactBundle, ArtifactFiles, ArtifactMetadata, PackageComponent } from '@ui-platform/visual-artifacts';
 import type { ComponentCatalogEntry } from '../../shared/types.js';
 import { EditingLifecycle, editingStatus, protectEditingDraft } from '../artifact-editor/editing-lifecycle.js';
@@ -14,13 +22,16 @@ import { compositionAuthoring, valueControls } from './authoring-controls.js';
 import { chooseFormCreation } from '../artifact-editor/form-creation.js';
 import { identifyRetainedSavedCard, immutableSavedCard, savedCardContextKey, type SavedCardContext, type SavedCardTargetSnapshot, type SavedCardTargetReader, type SavedCardRefusal } from './saved-card-target.js';
 
-export interface Workspace { pages: ArtifactBundle[]; components: ArtifactBundle[]; shells: ArtifactBundle[]; packages: ComponentCatalogEntry[] }
+export interface Workspace { pages: ArtifactBundle[]; components: ArtifactBundle[]; shells: ArtifactBundle[]; packages: ComponentCatalogEntry[]; pageLinks?: WorkspacePageLink[] }
 export interface VisualWorkspaceOptions {
-  request?: typeof api; workspace?: Workspace; initial?: { kind: 'page' | 'component' | 'shell'; locator: string };
+  verifyCanvasAuthority?: (signal: AbortSignal) => Promise<boolean>;
+  request?: typeof api; workspace?: Workspace; focusedPageAuthority?: boolean; initial?: { kind: 'page' | 'component' | 'shell'; locator: string };
   captureRequest?: () => SourceRequest;
   captureAssetRequest?: () => SourceRequest;
   applicationId?: string;
-  onDefinition?: (componentId: string) => void; onStateChange?: () => void;
+  canEdit?: () => boolean;
+  onWorkspaceReadDenied?: () => void;
+  onDefinition?: (id: string, kind?: 'component' | 'shell') => void; onStateChange?: () => void;
   applicationKey?: () => string;
   savedCardContext?: { get(): SavedCardContext | undefined; subscribe(invalidate: () => void): () => void };
 }
@@ -30,21 +41,48 @@ async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, { ...init, headers: { 'content-type': 'application/json', ...init?.headers } });
   const data = await response.json(); if (!response.ok) throw new Error(data.error ?? 'Visual Artifact request failed.'); return data;
 }
+function savedProtectedDataset(metadata: ArtifactMetadata): string | undefined {
+  const ids = new Set<string>();
+  for (const action of metadata.onLoad ?? []) {
+    if (action.kind !== 'service' || action.reference !== 'dataset.read') continue;
+    if (!action.input || typeof action.input !== 'object' || !('literal' in action.input) ||
+        Object.keys(action.input).length !== 1) return;
+    const input = action.input.literal;
+    if (!input || typeof input !== 'object' || Array.isArray(input) || !('datasetId' in input) ||
+        typeof input.datasetId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/.test(input.datasetId)) return;
+    ids.add(input.datasetId);
+  }
+  if (ids.size === 1) return ids.values().next().value;
+}
+
+function protectedPreviewUrl(value: string, location: URL, expectedPath: string): URL {
+  const url = new URL(value);
+  if (url.protocol !== 'http:' || !['localhost', '127.0.0.1'].includes(url.hostname) ||
+      url.hostname !== location.hostname || !url.port || url.origin === location.origin ||
+      url.username || url.password || url.search || url.hash || url.href !== url.origin + expectedPath) {
+    throw new Error('Protected Preview returned an unexpected address.');
+  }
+  return url;
+}
+
 export async function mountVisualEditor(target: HTMLElement, appKey: string, options: VisualWorkspaceOptions = {}) {
-  const copies = new Map<string, { bundle: ArtifactBundle; kind: 'page' | 'component' | 'shell'; lifecycle: EditingLifecycle<ArtifactFiles>; saveRequest?: SourceRequest }>();
+  const copies = new Map<string, { bundle: ArtifactBundle; kind: 'page' | 'component' | 'shell'; lifecycle: EditingLifecycle<ArtifactFiles>; saveRequest?: SourceRequest; selection: WorkingCopySelection }>();
   let copy: ReturnType<typeof copies.get>;
   const transport = await specializedTransport(options, () => { for (const item of copies.values()) item.lifecycle.suspend(); target.hidden = true; });
   const request = transport.request;
   let active = !options.initial, disposed = false, operations = 0;
   const base = `/api/apps/${encodeURIComponent(appKey)}`;
   let workspace: Workspace, selected: ArtifactBundle | undefined, selectedKind: 'page' | 'component' | 'shell' = 'page';
-  let files: ArtifactFiles, baseline: ArtifactFiles, hash = '', role: keyof ArtifactFiles = 'source', selectedNode = '', conflict = false, saving = false;
+  let files: ArtifactFiles, baseline: ArtifactFiles, hash = '', role: keyof ArtifactFiles = 'source', conflict = false, saving = false;
+  let selection = new WorkingCopySelection();
   let preview: HTMLIFrameElement | undefined, polling = false;
+  let protectedAttempt: { busy: boolean } | undefined;
   let previewSession = '', previewSequence = 0, previewPhase = 'unavailable', previewError = '';
   let previewDocument = '';
   const retiredPreviewDocuments = new Set<string>();
   let mountedPreview: { locator: string; kind: string; hash: string; name: string; route: string; savedHash?: string } | undefined;
   function paintPreview(): void {
+    paintProtectedPreview();
     const life = copy?.lifecycle, mounted = mountedPreview;
     let state = 'Saved Preview unavailable. Save, then open saved Preview.';
     if (life?.suspended || !active) state = 'Saved Preview unavailable while editing access is suspended.';
@@ -78,6 +116,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
   }
   function invalidateCard(reason: SavedCardRefusal, selection = false) {
     if (cardTerminal) return;
+    clearProtectedPreview();
     cardEpoch++; if (selection) cardSelectionGeneration++; else cardSourceGeneration++;
     cardPending = false; cardCompletion = undefined;
     publishCard({ state: 'unavailable', reason, generation: cardGenerations(), target: null });
@@ -88,14 +127,14 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     if (savedCardContextKey(readCardContext()) !== originalCardContextKey || readCardContext()?.applicationId !== options.applicationId) return 'CONTEXT_CHANGED';
     if (copy?.lifecycle.suspended) return 'SUSPENDED';
     if (!active || !target.isConnected || target.hidden || document.visibilityState === 'hidden') return 'NOT_ACTIVE';
-    if (!copy || selectedKind !== 'page' || !selectedNode) return 'NO_SELECTION';
+    if (!copy || selectedKind !== 'page' || !selection.nodeId) return 'NO_SELECTION';
     if (copy.lifecycle.inFlight || copy.lifecycle.state === 'saving') return 'SAVE_PENDING';
     if (copy.lifecycle.state === 'conflict') return 'SOURCE_UNCERTAIN';
     if (copy.lifecycle.failure || copy.lifecycle.state === 'error') return 'SAVE_FAILED';
     if (copy.lifecycle.dirty) return 'DIRTY_DRAFT';
   }
   function cardSignature() {
-    return JSON.stringify([savedCardContextKey(readCardContext()), selectedNode, copy?.bundle, copy?.lifecycle.baseline,
+    return JSON.stringify([savedCardContextKey(readCardContext()), selection.nodeId, copy?.bundle, copy?.lifecycle.baseline,
       copy?.lifecycle.generation, copy?.lifecycle.savedGeneration, copy?.lifecycle.state, copy?.lifecycle.dirty,
       workspace.packages, workspace.components.map(bundle => bundle.metadata?.componentId)]);
   }
@@ -107,7 +146,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     // Only the already-retained committed bundle/baseline is copied. No current
     // draft bytes, Component source, URL, transport or executable capability.
     const input = structuredClone({ context: readCardContext()!, bundle: copy!.bundle, baseline: copy!.lifecycle.baseline,
-      candidate: selectedNode, packages: workspace.packages, componentIds: workspace.components.map(bundle => bundle.metadata?.componentId), generation: cardGenerations() });
+      candidate: selection.nodeId, packages: workspace.packages, componentIds: workspace.components.map(bundle => bundle.metadata?.componentId), generation: cardGenerations() });
     void identifyRetainedSavedCard(input).then(value => {
       if (cardTerminal || epoch !== cardEpoch) return;
       cardPending = false;
@@ -115,7 +154,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
       publishCard(value);
     });
   }
-  const cardVisibility = () => invalidateCard('NOT_ACTIVE');
+  const cardVisibility = () => { invalidateCard('NOT_ACTIVE'); if (document.visibilityState !== 'visible') { canvasAdmission?.stop(); canvas?.invalidate(); } else admitCanvas(); };
   function currentCardSnapshot() {
     const reason = cardRefusal();
     if ((cardValue.state === 'identified' || cardPending) && reason) invalidateCard(reason);
@@ -136,7 +175,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
   const url = () => `${base}/visual-${plural(selectedKind)}?locator=${encodeURIComponent(selected!.locator)}`;
   target.innerHTML = `<div class="stack"><div class="pane-heading"><strong>Visual Artifacts</strong><span data-status aria-live="polite"></span></div>
     <div class="editor-actions"><button data-create="page">Create Page</button><button data-create="component">Create Platform Component</button><button data-create="form-dataset">Create Form from Dataset</button><button data-create="form">Create blank Form</button><select aria-label="Visual Artifact" data-artifacts><option value="">Select an artifact</option></select></div>
-    <div data-work hidden><div class="editor-actions"><button data-undo>Undo</button><button data-redo>Redo</button><button data-save>Save Now</button><button data-repair>Advanced source repair save</button><button data-reload>Reload / discard editor changes</button><button data-recover>Download editor recovery</button><button data-delete>Delete artifact</button><button data-preview>Open/Refresh saved Preview</button><span data-preview-status role="status" aria-live="polite"></span><button data-change-shell>Change Page Shell</button><button data-add-region>Add Region</button><button data-remove-node>Remove selected node</button></div>
+    <div data-work hidden><div class="editor-actions"><button data-undo>Undo</button><button data-redo>Redo</button><button data-save>Save Now</button><button data-repair>Advanced source repair save</button><button data-reload>Reload / discard editor changes</button><button data-recover>Download editor recovery</button><button data-delete>Delete artifact</button><button data-preview>Open/Refresh saved Preview</button><span data-preview-status role="status" aria-live="polite"></span><button type="button" data-protected-preview hidden>Open protected Preview</button><a data-protected-preview-link target="_blank" rel="noopener" hidden>View protected Preview</a><span data-protected-preview-status role="status" aria-live="polite"></span><button data-change-shell>Change Page Shell</button><button data-add-region>Add Region</button><button data-remove-node>Remove selected node</button></div>
     <p class="note">Saved Design Preview displays saved content. Save changes before opening it. Fixture demonstration is a separate testing facility; restricted Saved Preview readiness does not control Design Preview.</p><section data-main-content aria-label="Page main content" hidden></section><div data-diagnostics></div><div class="builder-layout" style="grid-template-columns:minmax(180px,1fr) minmax(220px,2fr)"><div class="stack"><strong>Structure</strong><select data-nodes size="8" aria-label="Visual node"></select>
     <label>Insert into selected container, or artifact root<select data-insert aria-label="Insert element"></select></label><p class="note">Choose an item here, then click Insert selected item. The navigation list inspects component definitions.</p><button data-add>Insert selected item</button><button data-root>Select artifact root</button><button data-move="up">Move layout item up</button><button data-move="down">Move layout item down</button><button data-duplicate-section>Duplicate section</button><div data-inspector></div></div>
     <div class="stack"><label>Source file<select data-file aria-label="Visual source file">${['source', 'css', 'metadata', 'fixtures', 'code'].map(name => `<option>${name}</option>`).join('')}</select></label><textarea data-source aria-label="Visual source" class="source-editor" spellcheck="false"></textarea><p class="note">Use the authoring controls for public settings, bindings, slots and events. Advanced source is preserved. Design preview does not persist data or run custom functions.</p></div></div><div data-preview-host></div></div></div>`;
@@ -160,7 +199,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     const menuId = await chooseNamedValue('Application Menu', composition.menus.map(menu => ({ value: menu.menuId, label: menu.name }))); if (!menuId || !active || disposed) return;
     if (!composition.menus.some(menu => menu.menuId === menuId)) throw new Error('Choose an Application Menu.');
     const wrapperId = `node_${crypto.randomUUID()}`, nodeId = `node_${crypto.randomUUID()}`, ids = [wrapperId, nodeId];
-    files.source = insertNode(files.source, 'nav', undefined, selectedNode || undefined, () => ids.shift()!);
+    files.source = insertNode(files.source, 'nav', undefined, selection.nodeId || undefined, () => ids.shift()!);
     files.source = setNodeAttribute(files.source, nodeId, 'data-uip-menu', menuId);
     files.source = setNodeAttribute(files.source, nodeId, 'aria-label', composition.menus.find(menu => menu.menuId === menuId)!.name);
     find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed();
@@ -179,16 +218,233 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     if (regions(files.source).some(region => region.regionId === id)) throw new Error('Region already exists.');
     const nodeId = `node_${crypto.randomUUID()}`;
     const candidate = files.source + `\n<section class="uip-layout-item" data-uip-node="${nodeId}" data-uip-region="${esc(id)}" data-uip-region-name="${esc(name)}"></section>\n`;
-    regions(candidate); files.source = candidate; selectedNode = nodeId;
+    regions(candidate); files.source = candidate; selectAfterEdit(nodeId);
     find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed();
   }
+  let organized: ReturnType<typeof mountPageEditingLayout> | undefined;
+  const canvasLocation = target.ownerDocument.location;
+  const canvasEnabled = import.meta.env.DEV && appKey === 'synthetic-north' &&
+    ['56449','56479','56489','56499','56509'].includes(canvasLocation?.port ?? '') && ['localhost','127.0.0.1'].includes(canvasLocation.hostname) &&
+    new URLSearchParams(canvasLocation.search).get('canvasV2') === '1';
+  let canvas: ReturnType<typeof createAuthoringCanvas> | undefined;
+  const canvasAdmission = canvasEnabled && options.verifyCanvasAuthority
+    ? createCanvasAdmission(options.verifyCanvasAuthority,()=>canvas?.refresh()) : undefined;
+  function admitCanvas() {
+    if (!canvasAdmission) return;
+    queueMicrotask(() => {
+      if (canvas && active && !disposed && !target.hidden && target.isConnected && !copy?.lifecycle.suspended &&
+          document.visibilityState === 'visible' && selectedKind === 'page' &&
+          canvasPageMatches(originalCardContextKey, savedCardContextKey(readCardContext()), selected?.metadata?.artifactId, readCardContext()?.page.id)) canvasAdmission.start();
+    });
+  }
+  if (canvasAdmission) target.addEventListener('uib-workspace-editor-attached',admitCanvas);
+  function authoringSnapshot(): AuthoringSnapshot | undefined {
+    if (!canvasAdmission?.valid() || !active || disposed || target.hidden || !target.isConnected || document.visibilityState !== 'visible' ||
+        !copy || copy.lifecycle.suspended || selectedKind !== 'page') return;
+    const admission = readCardContext();
+    const authority = savedCardContextKey(admission);
+    const artifactId = selected?.metadata?.artifactId;
+    if (!canvasPageMatches(originalCardContextKey, authority, artifactId, admission?.page.id)) return;
+    const metadata = parseMetadata(files.metadata).metadata;
+    if (!metadata || metadata.artifactId !== artifactId || metadata.kind !== 'page') return;
+    return { key:JSON.stringify([authority, artifactId, copy.lifecycle.generation]), source:files.source,
+      metadata:files.metadata, css:files.css, artifactId, partial:!!metadata.shellId,
+      components: workspace.packages.filter(pkg => !pkg.activationIssues?.length).map(pkg => ({
+        id:pkg.id, name:pkg.name ?? pkg.tagName, tagName:pkg.tagName,
+        definition:pkg.definition, presentation:pkg.presentation,
+      })) };
+  }
+  let dependencyFinding = '';
+  type SourceNode = ReturnType<typeof parseSource>['nodes'][number];
+  let parsedSource: { source: string; result: ReturnType<typeof parseSource> } | undefined;
+  function readStructure() {
+    if (parsedSource?.source !== files.source) parsedSource = { source: files.source, result: parseSource(files.source) };
+    const { result } = parsedSource;
+    if (selection.update(files.source, result.nodes)) invalidateCard('SELECTION_CHANGED', true);
+    return result;
+  }
+  function selectAfterEdit(id: string) {
+    readStructure();
+    selection.select(id);
+  }
+  function selectedSourceNode(parsed: ReturnType<typeof parseSource>) {
+    return parsed.nodes.find((_, index) => selection.keyAt(index) === selection.nodeId);
+  }
+  function insertionRefusal(node?: SourceNode): string {
+    if (options.canEdit?.() === false) return 'This Page is read-only.';
+    if (selection.nodeId && (!node || node.manual)) return 'Select a managed Section or container to insert content.';
+    if (selectedKind === 'page' && workingMetadata().shellId) {
+      let region = node;
+      while (region && !region.attributes['data-uip-region']) region = region.parent;
+      if (!region) return 'Select an existing Page-owned Region or a container inside it.';
+    }
+    if (!node) return '';
+    const ref = node.attributes['data-uip-component'];
+    if (ref) {
+      const slots = workspace.components.find(item => item.metadata?.componentId === ref)?.metadata?.public?.slots ??
+        workspace.packages.find(item => item.id === ref)?.definition?.runtime.slots.map(slot => slot.name);
+      return slots?.length ? '' : 'This Component has no public insertion slots. Select its surrounding Section to insert another item.';
+    }
+    return new Set(['section','div','main','aside','article','header','footer','nav','li']).has(node.tag)
+      ? '' : 'Select a Section or container. This element cannot contain a new layout item.';
+  }
+  function friendlyName(value: string): string {
+    const text = value.replace(/^uib-(?:forms-)?/, '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[-_]+/g, ' ');
+    return text.charAt(0).toUpperCase() + text.slice(1);
+  }
+  function structureLabel(node: SourceNode): string {
+    const component = node.attributes['data-uip-component'];
+    const template = document.createElement('template');
+    if (!node.children.length && !component) template.innerHTML = files.source.slice(node.openEnd,node.closeStart);
+    const text = (template.content.textContent ?? '').replace(/\s+/g,' ').trim();
+    const name = node.attributes['data-uip-region-name'] ??
+      workspace.components.find(item => item.metadata?.componentId === component)?.metadata?.displayName ??
+      (component ? friendlyName(workspace.packages.find(item => item.id === component)?.name ?? node.tag) : undefined) ??
+      (/^h[1-6]$/.test(node.tag) ? 'Heading ' + node.tag[1] : node.tag === 'section' ? 'Section' : node.tag);
+    return text ? name + ' — ' + text : name;
+  }
+  function structureIcon(node: SourceNode): string {
+    if (node.attributes['data-uip-component']) return 'workspace-shape-component';
+    if (node.attributes['data-uip-region']) return 'workspace-shape-region';
+    if (/^h[1-6]$/.test(node.tag)) return 'workspace-shape-heading';
+    if (node.tag === 'section' || node.tag === 'div') return 'workspace-shape-section';
+    return 'workspace-shape-text';
+  }
+  function refreshStructureRows(parsed: ReturnType<typeof parseSource>) {
+    if (!organized) return;
+    const keys = new Map<SourceNode,string>();
+    parsed.nodes.forEach((node,index) => {
+      const key = selection.keyAt(index);
+      keys.set(node,key);
+    });
+    const current = selectedSourceNode(parsed);
+    const selected = isWrapper(current?.parent) ? current?.parent : current;
+    const siblings = selected ? parsed.nodes.filter(item => item.parent === selected.parent) : [];
+    const index = selected ? siblings.indexOf(selected) : -1;
+    const canEdit = options.canEdit?.() !== false;
+    const managed = canEdit && !!current?.id && !selection.nodeId.startsWith('manual:') && !current.manual && !parsed.diagnostics.some(d => d.severity === 'error');
+    const eligible = (item?: SourceNode) => !!item?.id && !item.manual;
+    let duplicate = false;
+    if (managed && selectedKind === 'page' && current?.tag === 'section') {
+      try { duplicateSection(files,current.id!,workspace.packages); duplicate = true; } catch { /* Explain eligibility through the authoritative command if invoked. */ }
+    }
+    const component = current?.attributes['data-uip-component'];
+    const openDefinition = component && options.onDefinition &&
+      workspace.components.some(item => item.metadata?.componentId === component)
+      ? () => { status('Opening the reusable Component definition…'); options.onDefinition!(component); } : undefined;
+    organized.structure(parsed.nodes.map(node => ({id:keys.get(node)!,parent:node.parent ? keys.get(node.parent) : '',label:structureLabel(node),icon:structureIcon(node)})),
+      selection.nodeId, {up:managed && index>0 && eligible(siblings[index-1]),down:managed && index>=0 && eligible(siblings[index+1]),
+        into:managed && selectedKind === 'page', duplicate,remove:managed}, openDefinition, insertionRefusal(current));
+  }
+  const pageConfiguration = new Map<string,{state?:string;query?:number}>();
+  const componentSlots = (ref: string): readonly string[] => workspace.components.find(item => item.metadata?.componentId === ref)?.metadata?.public?.slots ??
+    workspace.packages.find(item => item.id === ref)?.definition?.runtime.slots.map(slot => slot.name) ?? [];
+  function movePlacement(id: string, targetId: string, position: 'before'|'after'|'inside', slot = 'default') {
+    if (!authoringSnapshot() || options.canEdit?.() === false || selectedKind !== 'page') throw new Error('This Page is not available for editing.');
+    const parsed = parseSource(files.source), sourceNode = parsed.nodes.find(node => node.id === id), destination = parsed.nodes.find(node => node.id === targetId);
+    if (!sourceNode || !destination) throw new Error('Choose managed Page elements.');
+    const hasRegion = (node?: SourceNode) => { while (node && !node.attributes['data-uip-region']) node = node.parent; return !!node; };
+    if (workingMetadata().shellId && (!hasRegion(sourceNode) || !hasRegion(destination))) throw new Error('Choose Page-owned Regions.');
+    const candidate = placeManagedNode(files.source,id,targetId,position,componentSlots,slot);
+    if (candidate === files.source) return;
+    files.source = candidate; selectAfterEdit(id); find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed();
+    status('Placement updated. Save to keep your changes.');
+  }
+  target.addEventListener('uib-organize-page-editor', () => {
+    if (!organized) {
+      organized = mountPageEditingLayout(target, selectStructureNode, () => { void moveIntoContainer(); }, (id,destination,position) => {
+        try { movePlacement(id,destination,position); } catch (error) { status(error instanceof Error ? error.message : String(error)); }
+      });
+      if (canvasEnabled) {
+        canvas = createAuthoringCanvas(target.ownerDocument,authoringSnapshot,{
+          capture:()=>selection.captureProjection(),
+          resolve:(stamp,nodeId)=>selection.resolveProjectedNode(stamp,nodeId),
+          selected:()=>selection.nodeId,
+          identify:()=>target.querySelector('[data-inspected-item]')?.getAttribute('title') || 'Selected element',
+          select:selectStructureNode,
+          drop: (kind,value,targetId,position) => {
+            try {
+              if (!authoringSnapshot() || options.canEdit?.() === false || selectedKind !== 'page') throw new Error('This Page is not available for editing.');
+              const parsed = parseSource(files.source);
+              const targetNode = parsed.nodes.find(node => node.id === targetId);
+              if (!targetNode || targetNode.manual) throw new Error('Choose a managed Page element.');
+              let region = targetNode;
+              while (region && !region.attributes['data-uip-region']) region = region.parent!;
+              if (workingMetadata().shellId && !region) throw new Error('Choose a Page-owned Region.');
+              let candidate: string, selectedId: string;
+              if (kind === 'node') {
+                if (value !== selection.nodeId) throw new Error('Select the element before moving it.');
+                movePlacement(value,targetId,position); return;
+              } else {
+                const choice = find<HTMLSelectElement>('[data-insert]');
+                if (!Array.from(choice.options).some(option => option.value === value && !option.disabled)) throw new Error('This component is not available.');
+                const sibling = isWrapper(targetNode.parent) ? targetNode.parent! : targetNode;
+                const parent = position === 'inside' ? targetNode : sibling.parent;
+                const parentRef = parent?.attributes['data-uip-component'];
+                const slots = workspace.components.find(item => item.metadata?.componentId === parentRef)?.metadata?.public?.slots ??
+                  workspace.packages.find(item => item.id === parentRef)?.definition?.runtime.slots.map(slot => slot.name);
+                if (!parent?.id || parent.manual || (parentRef ? !slots?.includes('default') : !['section','div','main','aside','article','header','footer','nav','li'].includes(parent.tag))) throw new Error('Choose a Page-owned container with an available default slot.');
+                const [type,...parts] = value.split(':'), ref = parts.join(':');
+                const pkg = workspace.packages.find(item => item.id === ref);
+                const tag = type === 'html' ? ref : type === 'package' ? pkg?.tagName : type === 'component' ? 'uip-component' : undefined;
+                if (!tag) throw new Error('This component is not available.');
+                const ids = [`node_${crypto.randomUUID()}`,`node_${crypto.randomUUID()}`]; selectedId = ids[1];
+                candidate = insertNode(files.source,tag,type === 'html' ? undefined : ref,parent.id,()=>ids.shift()!,parentRef ? '' : undefined);
+                if (ref === '@ui-base/ui:uib-heading') { const inserted = parseSource(candidate).nodes.find(item => item.id === selectedId); if (inserted) candidate = candidate.slice(0,inserted.openEnd)+'Heading'+candidate.slice(inserted.closeStart); }
+                if (position !== 'inside') candidate = placeManagedNode(candidate,selectedId,targetId,position,componentSlots);
+              }
+              if (candidate === files.source) return;
+              files.source = candidate; selectAfterEdit(selectedId); find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed();
+              status('Placement updated. Save to keep your changes.');
+            } catch (error) { status(error instanceof Error ? error.message : String(error)); }
+          },
+        });
+        organized.addAuthoringCanvas(canvas.host);
+        admitCanvas();
+      }
+    }
+    renderStructure();
+  });
+  async function moveIntoContainer() {
+    try {
+      if (!authoringSnapshot() || options.canEdit?.() === false || selectedKind !== 'page') throw new Error('This Page is not available for editing.');
+      const source = files.source, id = selection.nodeId, originalCopy = copy;
+      const choices = parseSource(source).nodes.filter(node => node.id && !node.manual).flatMap(node => {
+        const ref = node.attributes['data-uip-component'];
+        const names = ref ? componentSlots(ref) : ['default'];
+        return names.flatMap(slot => { try { placeManagedNode(source,id,node.id!,'inside',componentSlots,slot); return [{value:JSON.stringify([node.id,slot]),label:structureLabel(node)+(ref ? ' — '+slot+' slot' : '')}]; } catch { return []; } });
+      });
+      if (!choices.length) throw new Error('No eligible Page-owned containers are available.');
+      const destination = await chooseNamedValue('Move into container',choices);
+      if (!destination || source !== files.source || copy !== originalCopy || id !== selection.nodeId || !authoringSnapshot() || options.canEdit?.() === false) return;
+      const [targetId,slot] = JSON.parse(destination) as [string,string]; movePlacement(id,targetId,'inside',slot);
+    } catch (error) { status(error instanceof Error ? error.message : String(error)); }
+  }
   function renderMainContent(): void {
+    dependencyFinding = '';
     const host = find<HTMLElement>('[data-main-content]'); host.replaceChildren();
     host.hidden = selectedKind !== 'page' || !workingMetadata().shellId;
     if (host.hidden) return;
+    const pageRegions = () => {
+      const owned = regions(files.source).filter(region => region.nodeId);
+      for (const region of owned) {
+        const action = document.createElement('button');
+        action.type='button';
+        action.dataset.structureSelect=region.nodeId;
+        action.textContent = 'Select ' + region.displayName;
+        action.onclick = () => {
+          selection.select(region.nodeId!);
+          renderStructure();
+          organized?.focusStructure(selection.nodeId);
+        };
+        host.append(action);
+      }
+    };
     try {
       const shells = workspace.shells.filter(shell => shell.metadata?.artifactId === workingMetadata().shellId);
-      if (shells.length !== 1 || shells[0].diagnostics.some(d => d.severity === 'error')) throw new Error('The shared Shell is missing, ambiguous or needs repair.');
+      if (!shells.length) throw new Error('The assigned Shell is unavailable in this editor. It may be outside your presentation access or absent from the workspace.');
+      if (shells.length > 1) throw new Error('Multiple available Shells share the assigned identity.');
+      if (shells[0].diagnostics.some(d => d.severity === 'error')) throw new Error('The assigned Shell contains validation errors. Review it in the Shell editor.');
       const region = mainContentRegion(shells[0].files.source);
       const owned = regions(files.source).find(item => item.regionId === region.regionId);
       const label = region.displayName === region.regionId ? 'Main content' : region.displayName;
@@ -197,9 +453,9 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
       button.addEventListener('click', safe(() => {
         const current = mainContentRegion(shells[0].files.source);
         const existing = regions(files.source).find(item => item.regionId === current.regionId);
-        if (existing) { if (!existing.nodeId) throw new Error('The Page content area needs a managed identity. Repair source first.'); selectedNode = existing.nodeId; renderStructure(); }
+        if (existing) { if (!existing.nodeId) throw new Error('The Page content area needs a managed identity. Repair source first.'); selection.select(existing.nodeId); renderStructure(); }
         else addRegion(current.regionId, label);
-        find<HTMLSelectElement>('[data-nodes]').focus();
+        if (organized) organized.focusStructure(selection.nodeId); else find<HTMLSelectElement>('[data-nodes]').focus();
       })); host.append(button);
       if (!owned) {
         const useDefault = document.createElement('button'); useDefault.textContent = 'Use shared Shell default main content';
@@ -211,15 +467,26 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
         add.addEventListener('click', safe(() => {
           const current = regions(files.source).find(item => item.regionId === region.regionId);
           if (!current?.nodeId) throw new Error('Choose Page-specific main content first.');
-          selectedNode = current.nodeId; find<HTMLSelectElement>('[data-insert]').value = `html:${tag}`; find<HTMLButtonElement>('[data-add]').click();
+          selection.select(current.nodeId); find<HTMLSelectElement>('[data-insert]').value = `html:${tag}`; find<HTMLButtonElement>('[data-add]').click();
         })); host.append(add);
       }
-    } catch (error) { host.textContent = error instanceof Error ? error.message : String(error); }
+    } catch (error) { dependencyFinding = error instanceof Error ? error.message : String(error); host.textContent = dependencyFinding;
+      if (organized) pageRegions();
+    }
   }
-  find('[data-remove-node]').addEventListener('click', safe(() => {
-    const node = parseSource(files.source).nodes.find(node => node.id === selectedNode); if (!node) throw new Error('Select a Page-owned or Shell-owned node.');
-    if (!confirm('Remove selected node and its children? Removing a Page Region restores the Shell default; keeping an empty Region suppresses it.')) return;
-    files.source = selectedKind === 'page' ? removeManagedNode(files.source, selectedNode) : files.source.slice(0, node.start) + files.source.slice(node.end); selectedNode = ''; find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed();
+  find('[data-remove-node]').addEventListener('click', safe(async () => {
+    const nodeId = selection.nodeId, originalCopy = copy, source = files.source;
+    const node = parseSource(source).nodes.find(node => node.id === nodeId);
+    if (!node) throw new Error('Select a Page-owned or Shell-owned node.');
+    const message = 'Remove selected node and its children? Removing a Page Region restores the Shell default; keeping an empty Region suppresses it.';
+    const confirmed = organized ? await organized.confirmRemoval(message) : confirm(message);
+    if (!active || disposed || target.hidden || copy !== originalCopy || selection.nodeId !== nodeId || files.source !== source) return;
+    if (!confirmed) { if (organized) { organized.focusStructure(nodeId); status('Removal canceled.'); } return; }
+    files.source = selectedKind === 'page' ? removeManagedNode(source, nodeId) : source.slice(0, node.start) + source.slice(node.end);
+    readStructure();
+    find<HTMLTextAreaElement>('[data-source]').value = files[role];
+    changed();
+    if (organized) { organized.focusStructure(selection.nodeId); status('Removed element. Save to keep your changes.'); }
   }));
   find('[data-change-shell]').addEventListener('click', safe(async () => {
     if (dirty() || conflict) throw new Error('Save or recover changes before changing Shell.');
@@ -241,6 +508,10 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     select.innerHTML = '<option value="">Select an artifact</option>' + [['Pages', workspace.pages], ['Shells', workspace.shells ?? []], ['Platform Components', workspace.components]].map(([label, items]) => `<optgroup label="${label}">${(items as ArtifactBundle[]).map(b => `<option value="${label === 'Pages' ? 'page' : label === 'Shells' ? 'shell' : 'component'}:${esc(b.locator)}">${esc(b.metadata?.displayName ?? b.locator)}${b.diagnostics.some(d => d.severity === 'error') ? ' (needs repair)' : ''}</option>`).join('')}</optgroup>`).join('');
     if (selected) select.value = `${selectedKind}:${selected.locator}`;
     find<HTMLSelectElement>('[data-insert]').innerHTML = '<optgroup label="HTML">' + ['section', 'header', 'nav', 'footer', 'div', 'article', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'a', 'button', 'img', 'ul', 'li', 'span', 'uip-slot'].map(tag => `<option value="html:${tag}">${/^h[1-6]$/.test(tag) ? headingLabels[Number(tag[1]) - 1] : tag}</option>`).join('') + '</optgroup><optgroup label="Package Components">' + workspace.packages.filter(p => !p.activationIssues?.length).map(p => `<option value="package:${esc(p.id)}">${esc(p.name ?? p.tagName)}</option>`).join('') + '</optgroup><optgroup label="Platform Components">' + workspace.components.filter(b => b.metadata && !b.diagnostics.some(d => d.severity === 'error')).map(b => `<option value="component:${esc(b.metadata!.componentId)}">${esc(b.metadata!.displayName)}</option>`).join('') + '</optgroup>';
+    for (const option of Array.from(insert.querySelectorAll<HTMLOptionElement>('optgroup[label=\"Package Components\"] option'))) {
+      const item = workspace.packages.find(pkg => `package:${pkg.id}` === option.value);
+      if (item?.category) option.dataset.category = item.category;
+    }
     if (Array.from(insert.options).some(option => option.value === insertion)) insert.value = insertion;
   }
   function workingMetadata(): ArtifactMetadata { const metadata = parseMetadata(files.metadata).metadata; if (!metadata) throw new Error('Repair metadata JSON first.'); return metadata; }
@@ -255,54 +526,60 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     find<HTMLButtonElement>('[data-redo]').disabled = !lifecycle?.canRedo;
   }
   function changed(group?: string): void {
+    selection.invalidateProjection();
     invalidateCard('SOURCE_CHANGED');
     if (copy && JSON.stringify(files) !== JSON.stringify(copy.lifecycle.current)) { copy.saveRequest = transport.capture(); copy.lifecycle.edit(files, group); }
     paintState(); if (role !== 'source') find<HTMLTextAreaElement>('[data-source]').value = files[role];
     try { renderStructure(); } catch { status('Invalid local source retained. Repair source before using structured controls.'); }
   }
   function renderStructure(): void {
-    const parsed = parseSource(files.source);
+    const parsed = readStructure();
     const selector = find<HTMLSelectElement>('[data-nodes]');
     const shell = selectedKind === 'page' ? workspace.shells?.find(shell => shell.metadata?.artifactId === workingMetadata().shellId) : undefined;
     const label = (n: typeof parsed.nodes[number]): string => {
       let depth = 0; for (let parent = n.parent; parent; parent = parent.parent) depth++;
       const heading = parsed.nodes.find(child => child.start >= n.openEnd && child.end <= n.closeStart && /^h[1-6]$/.test(child.tag));
       const text = (item: typeof n) => { const template = document.createElement('template'); template.innerHTML = files.source.slice(item.openEnd, item.closeStart); return template.content.textContent ?? ''; };
-      const summary = (n.attributes['data-uip-region-name'] || n.attributes.heading || n.attributes.alt || (heading ? text(heading) : text(n))).replace(/\s+/g, ' ').trim().slice(0, 60);
-      return '\u00a0\u00a0'.repeat(depth) + n.tag + (summary ? ` — ${summary}` : '') + (!n.id || n.manual ? ' (manual)' : '');
+      const summary = (n.attributes.heading || n.attributes.alt || (heading ? text(heading) : text(n))).replace(/\s+/g, ' ').trim().slice(0, 60);
+      const componentId = n.attributes['data-uip-component'];
+      const name = n.attributes['data-uip-region-name'] || workspace.components.find(item => item.metadata?.componentId === componentId)?.metadata?.displayName ||
+        workspace.packages.find(item => item.id === componentId)?.name || n.tag;
+      return '\u00a0\u00a0'.repeat(depth) + name + (summary ? ` — ${summary}` : '') + (!n.id || n.manual ? ' (manual)' : '');
     };
-    selector.innerHTML = (shell ? '<optgroup label="Shell context — locked; edit the Shell">' + parseSource(shell.files.source).nodes.filter(n => !n.attributes['data-uip-region']).map(n => `<option disabled>🔒 ${esc(n.tag + ' ' + (n.id ?? ''))}</option>`).join('') + '</optgroup>' : '') + parsed.nodes.map((n, index) => `<option value="${esc(n.id ?? `manual:${index}`)}" title="${esc(n.id ?? 'Unmanaged HTML')}">${esc(label(n))}</option>`).join('');
-    selector.value = selectedNode;
+    selector.innerHTML = (shell ? '<optgroup label="Shell context — locked; edit the Shell">' + parseSource(shell.files.source).nodes.filter(n => !n.attributes['data-uip-region']).map(n => `<option disabled>🔒 ${esc(n.attributes.heading || n.attributes.alt || n.tag)}</option>`).join('') + '</optgroup>' : '') + parsed.nodes.map((n, index) => `<option value="${esc(selection.keyAt(index))}" title="${esc(n.id ?? 'Unmanaged HTML')}">${esc(label(n))}</option>`).join('');
+    selector.value = selection.nodeId;
+    renderMainContent();
     renderEditorProblems(find('[data-diagnostics]'), {
-      saved: selected?.diagnostics ?? [], local: parsed.diagnostics, revision: selected?.hash,
+      saved: selected?.diagnostics ?? [], local: parsed.diagnostics, dependency: dependencyFinding ? [{severity:'warning',message:dependencyFinding}] : [], revision: selected?.hash,
       targets: new Map(parsed.nodes.filter(n => n.id && !n.manual).map(n => [n.id!, label(n)])),
       select: id => {
         if (!parseSource(files.source).nodes.some(n => n.id === id && !n.manual) || ![...selector.options].some(o => o.value === id)) return false;
-        selector.value = id; selector.dispatchEvent(new Event('change')); selector.focus(); return true;
+        organized?.showDesign(); selectStructureNode(id); if (organized) organized.focusStructure(id); else selector.focus(); return true;
       },
     });
-    renderMainContent(); renderInspector();
+    renderInspector(parsed);
   }
-  function renderInspector(): void {
-    const inspector = find('[data-inspector]'); const parsed = parseSource(files.source);
-    const node = parsed.nodes.find(n => n.id === selectedNode);
-    inspector.innerHTML = '';
-    const definitionId = node?.attributes['data-uip-component'];
-    if (definitionId && workspace.components.some(component => component.metadata?.componentId === definitionId) && options.onDefinition) {
-      const edit = document.createElement('button'); edit.textContent = 'Edit Definition';
-      edit.onclick = () => options.onDefinition!(definitionId); inspector.append(edit);
-    }
-    if (!node) {
-      inspector.innerHTML = '<p class="note">Select a managed node to edit settings and bindings.</p>';
-      const manualIndex = /^manual:(\d+)$/.exec(selectedNode);
-      const manual = manualIndex ? parsed.nodes[Number(manualIndex[1])] : undefined;
-      if (manual && !manual.id) inspector.firstElementChild!.textContent = `This ${manual.tag} is an unmanaged/manual node: its HTML has no usable data-uip-node identity. A component reference alone does not make it managed. Existing source is preserved; insert a new instance using the insertion controls.`;
+  function renderPageProperties(inspector: HTMLElement) {
       const metadata = workingMetadata();
-      compositionAuthoring(inspector, { metadata, change: changeMetadata,
+      const configurationKey = selected?.locator ?? '';
+      const configuration = pageConfiguration.get(configurationKey) ?? {};
+      if (!pageConfiguration.has(configurationKey)) pageConfiguration.set(configurationKey,configuration);
+      compositionAuthoring(inspector, { metadata, change: changeMetadata, organized: !!organized, configuration,
         draft: actionDrafts.get('') ?? (() => { const draft = {}; actionDrafts.set('', draft); return draft; })(), refresh: () => { if (active && !disposed) renderInspector(); },
         workflows: async () => (await request<import('../../shared/automation-service-contract.js').AutomationAuthoringCatalog>(`${base}/automation-catalog`)).workflows, datasets: () => request(`${base}/datasets/discovery`), error: cause => status(String(cause)) });
       if (selectedKind === 'page' && metadata.shellId) {
-        const note = document.createElement('p'); note.textContent = `Shell: ${workspace.shells.find(shell => shell.metadata?.artifactId === metadata.shellId)?.metadata?.displayName ?? metadata.shellId}. Fixed content is edited in the Shell editor.`; inspector.append(note);
+        const shells = workspace.shells.filter(shell=>shell.metadata?.artifactId === metadata.shellId);
+        const shell = shells.length === 1 ? shells[0] : undefined;
+        const note = document.createElement('p');
+        note.textContent = shell ? 'Shell: '+shell.metadata!.displayName : 'Shell unavailable · see Problems';
+        inspector.append(note);
+        if (shell && options.onDefinition) {
+          const open = document.createElement('button');
+          open.type = 'button';
+          open.textContent = 'Open Shell definition';
+          open.addEventListener('click',safe(()=>options.onDefinition!(shell.metadata!.artifactId,'shell')));
+          inspector.append(open);
+        }
         const override = document.createElement('button'); override.textContent = 'Set Page Menu Item visibility / availability';
         override.addEventListener('click', safe(() => {
           const menuId = prompt('Application Menu ID:'); if (!menuId) return;
@@ -310,7 +587,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
           const setting = prompt('Override: hidden or disabled', 'hidden'); if (!setting || !['hidden', 'disabled'].includes(setting)) return;
           const value = prompt('true or false', 'true'); if (value !== 'true' && value !== 'false') return;
           changeMetadata(metadata => { metadata.menuOverrides ??= {}; const menu = metadata.menuOverrides[menuId] ??= {}; menu.items ??= {}; menu.items[itemId] ??= {}; Object.assign(menu.items[itemId], { [setting]: value === 'true' }); });
-        })); inspector.append(override);
+        })); override.dataset.authoringArea = 'navigation'; inspector.append(override);
         const local = document.createElement('button'); local.textContent = 'Add Page-local Menu Item';
         local.addEventListener('click', safe(() => {
           const menuId = prompt('Application Menu ID:'); if (!menuId) return;
@@ -319,7 +596,26 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
           const parentItemId = prompt('Parent Menu Item ID (empty for root):', ''); if (parentItemId === null) return;
           const item = { itemId: `local-${crypto.randomUUID()}`, label, destination: JSON.parse(destination) };
           changeMetadata(metadata => { metadata.menuOverrides ??= {}; const menu = metadata.menuOverrides[menuId] ??= {}; (menu.additions ??= []).push({ ...(parentItemId ? { parentItemId } : {}), item }); });
-        })); inspector.append(local);
+        })); local.dataset.navigationCreate = '';
+        if (organized) {
+          const navigation = document.createElement('section');
+          navigation.dataset.authoringArea = 'navigation';
+          navigation.className = 'page-navigation-config';
+          const bar = document.createElement('header'), name = document.createElement('h3');
+          name.textContent = 'Page-local menu configuration';
+          bar.append(name,local,override); navigation.append(bar);
+          const entries = Object.values(metadata.menuOverrides ?? {});
+          const additions = entries.flatMap(entry => entry.additions ?? []);
+          const hiddenCount = entries.reduce((total,entry) => total + Object.values(entry.items ?? {}).filter(item => item.hidden).length,0);
+          const disabledCount = entries.reduce((total,entry) => total + Object.values(entry.items ?? {}).filter(item => item.disabled).length,0);
+          const list = document.createElement('ul');
+          for (const {item} of additions) {
+            const row = document.createElement('li'); row.textContent = item.label; list.append(row);
+          }
+          const summary = document.createElement('p');
+          summary.textContent = additions.length + ' local items, ' + hiddenCount + ' visibility overrides, ' + disabledCount + ' availability overrides';
+          navigation.append(summary,list); inspector.append(navigation);
+        } else inspector.append(local);
       }
       if (metadata.form) {
         for (const [labelText, value, change] of [
@@ -335,15 +631,54 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
         const addMode = document.createElement('button'); addMode.textContent = 'Add mode';
         addMode.addEventListener('click', safe(() => { const name = prompt('Mode name:'); if (name) changeMetadata(m => { m.modes!.overrides[name] ??= {}; }); })); inspector.append(addMode);
       }
+  }
+  function renderInspector(parsed = readStructure()): void {
+    const inspector = find<HTMLElement>('[data-inspector]');
+    const node = selectedSourceNode(parsed);
+    renderSelectedProperties(parsed);
+    if (!organized) return;
+    const page = document.createElement('div');
+    if (selection.nodeId) renderPageProperties(page);
+    const manual = selection.nodeId.startsWith('manual:');
+    const kind = !node ? 'Page root' : manual ? 'Manual element' :
+      node.attributes['data-uip-component'] ? 'Component' :
+      node.attributes['data-uip-region'] ? 'Region' :
+      /^h[1-6]$/.test(node.tag) ? 'Heading ' + node.tag[1] :
+      node.tag === 'p' ? 'Paragraph' : node.tag[0].toUpperCase() + node.tag.slice(1);
+    if (node?.id && !manual) {
+      const identifier = document.createElement('p');
+      identifier.dataset.inspectorGroup = 'advanced';
+      identifier.textContent = 'Element ID · ' + node.id;
+      inspector.append(identifier);
+    }
+    organized.update(workingMetadata().displayName, {
+      label: node ? structureLabel(node).slice(0, 120) : workingMetadata().displayName, kind, nodeId: selection.nodeId,
+    }, inspector, page, dependencyFinding);
+    refreshStructureRows(parsed);
+    canvas?.refresh();
+  }
+  function renderSelectedProperties(parsed: ReturnType<typeof parseSource>): void {
+    const inspector = find<HTMLElement>('[data-inspector]');
+    const node = selectedSourceNode(parsed);
+    inspector.innerHTML = '';
+    const definitionId = node?.attributes['data-uip-component'];
+    if (!organized && definitionId && workspace.components.some(component => component.metadata?.componentId === definitionId) && options.onDefinition) {
+      const edit = document.createElement('button'); edit.textContent = 'Edit Definition';
+      edit.onclick = () => options.onDefinition!(definitionId); inspector.append(edit);
+    }
+    if (!node) { renderPageProperties(inspector); return; }
+    if (node.manual || selection.nodeId.startsWith('manual:')) {
+      const note = document.createElement('p');
+      note.textContent = 'This element is outside managed editing. Use Source for manual markup.';
+      inspector.append(note);
       return;
     }
-    if (node.manual) { inspector.textContent = 'Manual region: edit source directly.'; return; }
     if (selectedKind === 'page') {
       try {
-        appearanceTarget(files.source, selectedNode, !!workingMetadata().shellId);
-        const original = { copy, node: selectedNode, source: files.source, css: files.css, metadata: files.metadata, app: options.applicationKey?.(), selection: cardSelectionGeneration, editing: copy?.lifecycle.generation, context: savedCardContextKey(readCardContext()) };
-        const current = () => !disposed && active && !target.hidden && target.isConnected && !copy?.lifecycle.suspended && copy === original.copy && selectedNode === original.node && files.source === original.source && files.css === original.css && files.metadata === original.metadata && cardSelectionGeneration === original.selection && copy?.lifecycle.generation === original.editing && savedCardContextKey(readCardContext()) === original.context && options.applicationKey?.() === original.app;
-        appearanceControls(inspector, selectedNode, readAppearance(files.css, selectedNode), (property, value) => { void safe(async () => {
+        appearanceTarget(files.source, selection.nodeId, !!workingMetadata().shellId);
+        const original = { copy, node: selection.nodeId, source: files.source, css: files.css, metadata: files.metadata, app: options.applicationKey?.(), selection: cardSelectionGeneration, editing: copy?.lifecycle.generation, context: savedCardContextKey(readCardContext()) };
+        const current = () => !disposed && active && !target.hidden && target.isConnected && !copy?.lifecycle.suspended && copy === original.copy && selection.nodeId === original.node && files.source === original.source && files.css === original.css && files.metadata === original.metadata && cardSelectionGeneration === original.selection && copy?.lifecycle.generation === original.editing && savedCardContextKey(readCardContext()) === original.context && options.applicationKey?.() === original.app;
+        appearanceControls(inspector, selection.nodeId, readAppearance(files.css, selection.nodeId), (property, value) => { void safe(async () => {
           if (!current()) throw new Error('Selection or source changed. Reselect the HTML element before styling.');
           let sharedCss = '';
           if (workingMetadata().shellId) {
@@ -360,33 +695,33 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
           if (next !== files.css) { files.css = next; find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed(); }
         })(); });
       } catch (error) {
-        const note = document.createElement('p'); note.textContent = `Appearance unavailable: ${error instanceof Error ? error.message : String(error)}`; inspector.append(note);
+        if (!node.attributes['data-uip-component']) { const note = document.createElement('p'); note.dataset.inspectorGroup = 'advanced'; note.textContent = `Appearance unavailable: ${error instanceof Error ? error.message : String(error)}`; inspector.append(note); }
       }
     }
     if (selectedKind === 'page' && !workingMetadata().shellId && isPageRootSection(node)) {
       const label = document.createElement('label'); label.textContent = 'Anchor ID';
       const input = document.createElement('input'); input.setAttribute('aria-label', 'Anchor ID'); input.value = node.attributes.id ?? ''; input.placeholder = 'features';
-      input.addEventListener('change', safe(() => { files.source = input.value ? setNodeAttribute(files.source, selectedNode, 'id', input.value, 'page') : removeNodeAttribute(files.source, selectedNode, 'id', 'page'); find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed(); }));
+      input.addEventListener('change', safe(() => { files.source = input.value ? setNodeAttribute(files.source, selection.nodeId, 'id', input.value, 'page') : removeNodeAttribute(files.source, selection.nodeId, 'id', 'page'); find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed(); }));
       label.append(input); inspector.append(label);
     }
     if (/^h[1-6]$/.test(node.tag) && !node.attributes['data-uip-component']) {
       const label = document.createElement('label'); label.textContent = 'Heading level';
       const select = document.createElement('select'); select.setAttribute('aria-label', 'Heading level');
       headingLabels.forEach((text, index) => select.add(new Option(text, `h${index + 1}`))); select.value = node.tag;
-      select.addEventListener('change', safe(() => { files.source = setHeadingLevel(files.source, selectedNode, select.value); find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed(); }));
+      select.addEventListener('change', safe(() => { files.source = setHeadingLevel(files.source, selection.nodeId, select.value); find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed(); }));
       label.append(select); inspector.append(label);
     }
     for (const name of node.tag === 'a' ? ['href'] : node.tag === 'img' ? ['src', 'alt'] : []) {
       const label = document.createElement('label'); label.textContent = name === 'href' ? 'Link destination (href)' : name === 'src' ? 'Image source (src)' : 'Alternative text (alt)';
       const input = document.createElement('input'); input.value = Object.entries(node.attributes).find(([key]) => key.toLowerCase() === name)?.[1] ?? ''; input.setAttribute('aria-label', label.textContent);
-      const setValue = (value: string) => { const next = setNodeAttribute(files.source, selectedNode, name, value, selectedKind); if (selectedKind === 'page' && name === 'href') validatePageLinks(files.source, next, workspace.pages, { allowComposed: !!workingMetadata().shellId }); files.source = next; input.value = value; find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed(); };
+      const setValue = (value: string) => { const next = setNodeAttribute(files.source, selection.nodeId, name, value, selectedKind); if (selectedKind === 'page' && name === 'href') validatePageLinks(files.source, next, workspace.pageLinks ?? workspace.pages, { allowComposed: !!workingMetadata().shellId }); files.source = next; input.value = value; find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed(); };
       input.addEventListener('change', safe(() => setValue(input.value)));
       label.append(input); inspector.append(label);
       if (name === 'src' && !node.attributes['data-uip-branding']) {
         const choose = document.createElement('button'); choose.textContent = 'Choose Application image';
         choose.addEventListener('click', safe(async () => {
-          const original = { copy, source: files.source, metadata: files.metadata, node: selectedNode, kind: selectedKind, application: options.applicationKey?.(), epoch: cardEpoch };
-          const current = () => !disposed && active && !target.hidden && target.isConnected && !copy?.lifecycle.suspended && !conflict && copy === original.copy && selectedKind === original.kind && selectedNode === original.node && files.source === original.source && files.metadata === original.metadata && cardEpoch === original.epoch && options.applicationKey?.() === original.application;
+          const original = { copy, source: files.source, metadata: files.metadata, node: selection.nodeId, kind: selectedKind, application: options.applicationKey?.(), epoch: cardEpoch };
+          const current = () => !disposed && active && !target.hidden && target.isConnected && !copy?.lifecycle.suspended && !conflict && copy === original.copy && selectedKind === original.kind && selection.nodeId === original.node && files.source === original.source && files.metadata === original.metadata && cardEpoch === original.epoch && options.applicationKey?.() === original.application;
           const assetRequest = options.captureAssetRequest?.() ?? transport.capture();
           const path = await chooseApplicationImage(base, assetRequest, current);
           if (!path) return;
@@ -396,25 +731,26 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
       }
       if (name === 'href' && selectedKind === 'page') {
         const destination = document.createElement('select'); destination.setAttribute('aria-label', 'Saved Page destination'); destination.add(new Option('Choose a saved Page', ''));
-        for (const page of workspace.pages) if (isPlainPageRoute(page.metadata?.route) && (!page.metadata?.shellId || !!workingMetadata().shellId && !!page.metadata.routeId && workspace.shells.filter(shell => shell.metadata?.artifactId === page.metadata!.shellId && !shell.diagnostics.some(d => d.severity === 'error')).length === 1) && !page.diagnostics.some(d => d.severity === 'error') && workspace.pages.filter(p => p.metadata?.route === page.metadata!.route).length === 1) destination.add(new Option(`${page.metadata.displayName} — ${page.metadata.route}`, page.metadata.route));
+        const linkPages = workspace.pageLinks ?? workspace.pages;
+        for (const page of linkPages) if (isPlainPageRoute(page.metadata?.route) && (!page.metadata?.shellId || !!workingMetadata().shellId && !!page.metadata.routeId && workspace.shells.filter(shell => shell.metadata?.artifactId === page.metadata!.shellId && !shell.diagnostics.some(d => d.severity === 'error')).length === 1) && !page.diagnostics.some(d => d.severity === 'error') && linkPages.filter(p => p.metadata?.route === page.metadata!.route).length === 1) destination.add(new Option(`${page.metadata.displayName} — ${page.metadata.route}`, page.metadata.route));
         destination.value = input.value; destination.addEventListener('change', safe(() => { if (destination.value) setValue(destination.value); })); inspector.append(destination);
       }
     }
-    const classLabel = document.createElement('label'); classLabel.textContent = 'CSS classes'; const classInput = document.createElement('input'); classInput.value = node.attributes.class ?? '';
-    classInput.addEventListener('change', safe(() => { files.source = setNodeAttribute(files.source, selectedNode, 'class', classInput.value); find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed(); })); classLabel.append(classInput); inspector.append(classLabel);
+    const classLabel = document.createElement('label'); classLabel.dataset.inspectorGroup = 'advanced'; classLabel.textContent = 'CSS classes'; const classInput = document.createElement('input'); classInput.value = node.attributes.class ?? '';
+    classInput.addEventListener('change', safe(() => { files.source = setNodeAttribute(files.source, selection.nodeId, 'class', classInput.value); find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed(); })); classLabel.append(classInput); inspector.append(classLabel);
     if (selectedKind === 'shell' && ['img', 'strong', 'span', 'p', 'h1', 'h2', 'h3'].includes(node.tag)) {
       const label = document.createElement('label'); label.textContent = 'Application branding'; const select = document.createElement('select');
       select.setAttribute('aria-label', 'Application branding');
       for (const key of ['', ...(node.tag === 'img' ? ['primaryLogo', 'secondaryLogo', 'favicon'] : ['applicationName', 'shortName'])]) select.add(new Option(key || 'No branding binding', key));
       select.value = node.attributes['data-uip-branding'] ?? '';
-      select.onchange = safe(() => { files.source = setNodeAttribute(files.source, selectedNode, 'data-uip-branding', select.value); find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed(); }); label.append(select); inspector.append(label);
+      select.onchange = safe(() => { files.source = setNodeAttribute(files.source, selection.nodeId, 'data-uip-branding', select.value); find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed(); }); label.append(select); inspector.append(label);
     }
     if (node.attributes['data-uip-region']) {
       const label = document.createElement('label'); label.textContent = 'Region display name (stable ID unchanged)';
       const input = document.createElement('input'); input.value = node.attributes['data-uip-region-name'] ?? node.attributes['data-uip-region'];
-      input.addEventListener('change', safe(() => { files.source = setNodeAttribute(files.source, selectedNode, 'data-uip-region-name', input.value); find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed(); })); label.append(input); inspector.append(label);
+      input.addEventListener('change', safe(() => { files.source = setNodeAttribute(files.source, selection.nodeId, 'data-uip-region-name', input.value); find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed(); })); label.append(input); inspector.append(label);
     }
-    const field = workingMetadata().form?.fields.find(f => f.node === selectedNode);
+    const field = workingMetadata().form?.fields.find(f => f.node === selection.nodeId);
     if (field) {
       const mode = document.createElement('select'); mode.setAttribute('aria-label', 'Field override mode');
       for (const name of ['base', ...Object.keys(workingMetadata().modes!.overrides)]) { const option = document.createElement('option'); option.textContent = name; mode.append(option); }
@@ -434,11 +770,11 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     const component = workspace.components.find(c => c.metadata?.componentId === node.attributes['data-uip-component']);
     const contracts = pkg?.definition?.builder.settings ?? (pkg ? legacyPackageSettingContracts(pkg) : component?.metadata?.public?.properties ?? {});
     let settings: Record<string, unknown>;
-    try { settings = pkg ? readNodeSettings(files.source, selectedNode, pkg.definition, contracts) : JSON.parse(node.attributes['data-uip-settings'] ?? '{}'); } catch { inspector.textContent = 'Repair settings/source before editing properties.'; return; }
+    try { settings = pkg ? readNodeSettings(files.source, selection.nodeId, pkg.definition, contracts) : JSON.parse(node.attributes['data-uip-settings'] ?? '{}'); } catch { inspector.textContent = 'Repair settings/source before editing properties.'; return; }
     const writeSetting = (key: string, value: unknown) => {
       settings[key] = value;
-      if (pkg) files.source = setNodeSetting(files.source, selectedNode, key, value, pkg.definition, contracts);
-      else files.source = setNodeAttribute(files.source, selectedNode, 'data-uip-settings', JSON.stringify(settings));
+      if (pkg) files.source = setNodeSetting(files.source, selection.nodeId, key, value, pkg.definition, contracts);
+      else files.source = setNodeAttribute(files.source, selection.nodeId, 'data-uip-settings', JSON.stringify(settings));
     };
     if (pkg && !pkg.definition) {
       inspector.append(Object.assign(document.createElement('p'), { textContent: 'Legacy package metadata: only declared attributes/properties are configurable. Typed public slots/events are unavailable unless explicitly declared.' }));
@@ -447,7 +783,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
       for (const key of new Set([...(pkg.attributes ?? []), ...(pkg.properties ?? [])])) {
         if (contracts[key]) continue;
         const label = document.createElement('label'); label.textContent = key; const input = document.createElement('input'); input.setAttribute('aria-label', `Setting ${key}`); input.value = String(settings[key] ?? node.attributes[key] ?? '');
-        input.onchange = safe(() => { settings[key] = input.value; files.source = setNodeAttribute(files.source, selectedNode, 'data-uip-settings', JSON.stringify(settings)); changed(); }); label.append(input); inspector.append(label);
+        input.onchange = safe(() => { settings[key] = input.value; files.source = setNodeAttribute(files.source, selection.nodeId, 'data-uip-settings', JSON.stringify(settings)); changed(); }); label.append(input); inspector.append(label);
       }
     }
     for (const [key, contract] of Object.entries(contracts)) {
@@ -461,13 +797,38 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
           writeSetting(key, value); find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed();
         }); continue;
       }
-      const label = document.createElement('label'); label.textContent = key;
       const values = key === 'mode' && component?.metadata?.modes ? Object.keys(component.metadata.modes.overrides) : contract.enum;
+      if (contract.type === 'string' && !values && !contract.format && packageSetting?.binding?.kind !== 'slot') {
+        const control = document.createElement('uib-forms-textbox') as HTMLElement & { value: string };
+        control.setAttribute('label', friendlyName(key)); control.setAttribute('value', String(settings[key] ?? contract.default ?? ''));
+        const editingCopy = copy, editingNode = selection.nodeId;
+        control.addEventListener('uib-forms-textbox-change', safe(() => {
+          if (copy !== editingCopy || selection.nodeId !== editingNode) throw new Error('Reselect the component before editing.');
+          writeSetting(key, control.value); find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed();
+        })); inspector.append(control);
+        const attribute = packageSetting?.binding?.kind === 'attribute' ? packageSetting.binding.name : pkg && !pkg.definition && /^[a-z][a-z0-9-]*$/.test(key) ? key : undefined;
+        if (contract.default !== undefined || (attribute && !contract.required)) {
+          const reset = document.createElement('button'); reset.type = 'button'; reset.textContent = 'Reset ' + friendlyName(key);
+          reset.addEventListener('click', safe(() => {
+            if (copy !== editingCopy || selection.nodeId !== editingNode) throw new Error('Reselect the component before editing.');
+            if (contract.default !== undefined) writeSetting(key,contract.default);
+            else if (attribute) {
+              files.source = removeNodeAttribute(files.source,editingNode,attribute);
+              const current = parseSource(files.source).nodes.find(item => item.id === editingNode);
+              const stored = JSON.parse(current?.attributes['data-uip-settings'] ?? '{}'); delete stored[key];
+              files.source = Object.keys(stored).length ? setNodeAttribute(files.source,editingNode,'data-uip-settings',JSON.stringify(stored)) : removeNodeAttribute(files.source,editingNode,'data-uip-settings');
+            }
+            find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed();
+          })); inspector.append(reset);
+        }
+        continue;
+      }
+      const label = document.createElement('label'); label.textContent = friendlyName(key);
       const input = values ? document.createElement('select') : packageSetting?.binding?.kind === 'slot' && packageSetting.binding.content === 'text' ? document.createElement('textarea') : document.createElement('input');
-      if (input instanceof HTMLSelectElement) values!.forEach(value => { const option = document.createElement('option'); option.value = JSON.stringify(value); option.textContent = String(value); input.append(option); });
+      if (input instanceof HTMLSelectElement) { if (settings[key] === undefined && contract.default === undefined) { const option = document.createElement('option'); option.value = ''; option.textContent = 'Component default'; option.disabled = true; input.append(option); } values!.forEach(value => { const option = document.createElement('option'); option.value = JSON.stringify(value); option.textContent = String(value); input.append(option); }); }
       if (input instanceof HTMLInputElement) input.type = contract.type === 'boolean' ? 'checkbox' : contract.type === 'number' ? 'number' : 'text';
       const value = settings[key] ?? contract.default;
-      if (input instanceof HTMLSelectElement) input.value = JSON.stringify(value);
+      if (input instanceof HTMLSelectElement) input.value = value === undefined ? '' : JSON.stringify(value);
       else if (input instanceof HTMLInputElement && input.type === 'checkbox') input.checked = Boolean(value);
       else input.value = typeof value === 'object' ? JSON.stringify(value) : String(value ?? '');
       input.setAttribute('aria-label', `Setting ${key}`);
@@ -478,11 +839,26 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
         find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed();
       }));
       label.append(input); inspector.append(label);
+      const attribute = packageSetting?.binding?.kind === 'attribute' ? packageSetting.binding.name : pkg && !pkg.definition && /^[a-z][a-z0-9-]*$/.test(key) ? key : undefined;
+      if (contract.default !== undefined || (attribute && !contract.required)) {
+        const reset = document.createElement('button'); reset.type = 'button'; reset.textContent = 'Reset ' + friendlyName(key);
+        reset.addEventListener('click', safe(() => {
+          if (contract.default !== undefined) writeSetting(key, contract.default);
+          else if (attribute) {
+            files.source = removeNodeAttribute(files.source, selection.nodeId, attribute);
+            const current = parseSource(files.source).nodes.find(item => item.id === selection.nodeId);
+            const stored = JSON.parse(current?.attributes['data-uip-settings'] ?? '{}');
+            delete stored[key];
+            files.source = Object.keys(stored).length ? setNodeAttribute(files.source, selection.nodeId, 'data-uip-settings', JSON.stringify(stored)) : removeNodeAttribute(files.source, selection.nodeId, 'data-uip-settings');
+          }
+          find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed();
+        })); inspector.append(reset);
+      }
       if (contract.type === 'string' && contract.format === 'image-url' && !values) {
         const choose = document.createElement('button'); choose.textContent = `Choose Application image for ${key}`;
         choose.addEventListener('click', safe(async () => {
-          const original = { copy, source: files.source, metadata: files.metadata, node: selectedNode, kind: selectedKind, application: options.applicationKey?.(), selection: cardSelectionGeneration };
-          const current = () => !disposed && active && !target.hidden && target.isConnected && !copy?.lifecycle.suspended && !conflict && copy === original.copy && selectedKind === original.kind && selectedNode === original.node && files.source === original.source && files.metadata === original.metadata && cardSelectionGeneration === original.selection && options.applicationKey?.() === original.application;
+          const original = { copy, source: files.source, metadata: files.metadata, node: selection.nodeId, kind: selectedKind, application: options.applicationKey?.(), selection: cardSelectionGeneration };
+          const current = () => !disposed && active && !target.hidden && target.isConnected && !copy?.lifecycle.suspended && !conflict && copy === original.copy && selectedKind === original.kind && selection.nodeId === original.node && files.source === original.source && files.metadata === original.metadata && cardSelectionGeneration === original.selection && options.applicationKey?.() === original.application;
           const path = await chooseApplicationImage(base, options.captureAssetRequest?.() ?? transport.capture(), current);
           if (!path) return;
           if (!current()) throw new Error('Selection changed. Reopen the image chooser.');
@@ -492,11 +868,25 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
         inspector.append(choose);
       }
     }
-    if (!node.attributes['data-uip-component'] && !isWrapper(node)) {
-      const label = document.createElement('label'); label.textContent = 'Text content'; const input = document.createElement('input'); input.value = files.source.slice(node.openEnd, node.closeStart);
-      const textCopy = copy, textNodeId = selectedNode;
+    if (node.attributes['data-uip-component'] === '@ui-base/ui:uib-heading' && node.tag === 'uib-heading' && !node.children.length) {
+      const label = document.createElement('label'); label.textContent = 'Heading text';
+      const input = document.createElement('input'); input.setAttribute('aria-label','Heading text');
+      const text = document.createElement('template'); text.innerHTML = files.source.slice(node.openEnd,node.closeStart); input.value = text.content.textContent ?? '';
+      const originalCopy = copy, originalNode = selection.nodeId;
       input.addEventListener('change', safe(() => {
-        if (copy !== textCopy || selectedNode !== textNodeId) throw new Error('Text selection changed. Reselect the element before editing text.');
+        if (copy !== originalCopy || selection.nodeId !== originalNode) throw new Error('Reselect the Heading before editing its text.');
+        const matches = parseSource(files.source).nodes.filter(item => item.id === originalNode);
+        const current = matches.length === 1 ? matches[0] : undefined;
+        if (!current || current.manual || current.children.length || current.tag !== 'uib-heading' || current.attributes['data-uip-component'] !== '@ui-base/ui:uib-heading') throw new Error('Heading is no longer editable.');
+        files.source = files.source.slice(0,current.openEnd) + esc(input.value) + files.source.slice(current.closeStart);
+        find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed();
+      })); label.append(input); inspector.append(label);
+    }
+    if (!node.attributes['data-uip-component'] && !isWrapper(node) && !node.children.length) {
+      const label = document.createElement('label'); label.textContent = 'Text content'; const input = document.createElement('input'); input.value = files.source.slice(node.openEnd, node.closeStart);
+      const textCopy = copy, textNodeId = selection.nodeId;
+      input.addEventListener('change', safe(() => {
+        if (copy !== textCopy || selection.nodeId !== textNodeId) throw new Error('Text selection changed. Reselect the element before editing text.');
         // A destination/property change may have rebuilt the inspector before blur.
         // Resolve offsets against the current source, never its rendered snapshot.
         const currentNodes = parseSource(files.source).nodes.filter(item => item.id === textNodeId);
@@ -513,8 +903,8 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     const slots = component?.metadata?.public?.slots ?? pkg?.definition?.runtime.slots.map(slot => slot.name) ?? pkg?.slots;
     const parentSlots = parentComponent?.metadata?.public?.slots ?? parentPackage?.definition?.runtime.slots.map(slot => slot.name) ?? parentPackage?.slots;
     compositionAuthoring(inspector, {
-      metadata: workingMetadata(), node: selectedNode, change: changeMetadata, slots,
-      draft: actionDrafts.get(selectedNode) ?? (() => { const draft = {}; actionDrafts.set(selectedNode, draft); return draft; })(), refresh: () => { if (active && !disposed) renderInspector(); },
+      metadata: workingMetadata(), node: selection.nodeId, change: changeMetadata, slots,
+      draft: actionDrafts.get(selection.nodeId) ?? (() => { const draft = {}; actionDrafts.set(selection.nodeId, draft); return draft; })(), refresh: () => { if (active && !disposed) renderInspector(); },
       bindingTargets: component ? Object.keys(contracts).map(key => `property:${key}`) : pkg?.definition ? Object.keys(contracts).filter(key => contracts[key] && pkg.definition!.builder.settings[key].binding?.kind !== 'event').map(key => `setting:${key}`) : pkg ? [...new Set([...(pkg.attributes ?? []), ...Object.keys(contracts)])].map(key => `attribute:${key}`) : ['text', 'attribute:href', 'attribute:aria-label', 'property:disabled'],
       events: component ? Object.keys(component.metadata!.public?.events ?? {}) : pkg ? Object.keys(pkg.definition?.runtime.events ?? {}).concat(pkg.events ?? []) : ['click', 'change', 'input', 'submit'],
       ...(parentSlots && slotChild.id ? { slot: { value: slotChild.attributes.slot || (parentPackage ? 'default' : ''), choices: parentSlots, change: value => { files.source = setNodeAttribute(files.source, slotChild.id!, 'slot', parentPackage && value === 'default' ? '' : value); changed(); } } } : {}),
@@ -523,13 +913,13 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     if (node.tag === 'uip-slot') {
       const label = document.createElement('label'); label.textContent = 'Public slot outlet'; const slot = document.createElement('select'); slot.setAttribute('aria-label', 'Public slot outlet');
       for (const name of workingMetadata().public?.slots ?? []) slot.add(new Option(name, name)); slot.value = node.attributes.name ?? '';
-      slot.onchange = safe(() => { files.source = setNodeAttribute(files.source, selectedNode, 'name', slot.value); changed(); }); label.append(slot); inspector.append(label);
+      slot.onchange = safe(() => { files.source = setNodeAttribute(files.source, selection.nodeId, 'name', slot.value); changed(); }); label.append(slot); inspector.append(label);
     }
     const wrapper = isWrapper(node) ? node : isWrapper(node.parent) ? node.parent : undefined;
     if (!wrapper?.id) { inspector.insertAdjacentHTML('beforeend', '<p class="note">Layout is manual for this node.</p>'); return; }
-    const layoutSelection = selectedNode, layoutSource = files.source, layoutWrapper = wrapper.id!;
-    layoutControls(inspector, layoutWrapper, selectedNode, workingMetadata, (breakpoint, updates) => { void safe(() => {
-      if (selectedNode !== layoutSelection || files.source !== layoutSource || !inspector.isConnected) throw new Error('Layout selection changed. Reselect its wrapper.');
+    const layoutSelection = selection.nodeId, layoutSource = files.source, layoutWrapper = wrapper.id!;
+    layoutControls(inspector, layoutWrapper, selection.nodeId, workingMetadata, (breakpoint, updates) => { void safe(() => {
+      if (selection.nodeId !== layoutSelection || files.source !== layoutSource || !inspector.isConnected) throw new Error('Layout selection changed. Reselect its wrapper.');
       const currentNodes = parseSource(files.source).nodes.filter(item => item.id === layoutSelection);
       if (currentNodes.length !== 1 || currentNodes[0].manual) throw new Error('Select one managed layout target.');
       if (selectedKind === 'page' && workingMetadata().shellId) {
@@ -542,12 +932,14 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     })(); }, layoutViewports.get(layoutWrapper), viewport => layoutViewports.set(layoutWrapper, viewport));
   }
   function open(bundle: ArtifactBundle, kind: 'page' | 'component' | 'shell', replace = false): void {
+    canvasAdmission?.stop();
+    canvas?.invalidate();
     invalidateCard('SOURCE_CHANGED');
     bundle = structuredClone(bundle);
     const key = `${kind}:${bundle.locator}`;
     let retained = copies.get(key);
     if (!retained) {
-      const record = { bundle, kind, lifecycle: undefined! as EditingLifecycle<ArtifactFiles>, saveRequest: undefined as SourceRequest | undefined };
+      const record = { bundle, kind, lifecycle: undefined! as EditingLifecycle<ArtifactFiles>, saveRequest: undefined as SourceRequest | undefined, selection: new WorkingCopySelection() };
       record.lifecycle = new EditingLifecycle(bundle.files, async candidate => {
         const authorized = record.saveRequest;
         if (!authorized) throw new Error('The original authorized editing context is required.');
@@ -567,7 +959,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
         if (copy === record) {
           const changedSource = JSON.stringify(files) !== JSON.stringify(record.lifecycle.current);
           files = structuredClone(record.lifecycle.current); baseline = structuredClone(record.lifecycle.baseline); selected = record.bundle; hash = record.bundle.hash;
-          if (changedSource) { find<HTMLTextAreaElement>('[data-source]').value = files[role]; try { renderStructure(); } catch { /* Invalid draft remains editable. */ } }
+          if (changedSource) { selection.invalidateProjection(); find<HTMLTextAreaElement>('[data-source]').value = files[role]; try { renderStructure(); } catch { /* Invalid draft remains editable. */ } }
           paintState();
         } else options.onStateChange?.();
         if (completed) evaluateCard();
@@ -577,7 +969,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
       if (replace || bundle.hash !== retained.bundle.hash && !retained.lifecycle.dirty) { retained.bundle = bundle; retained.lifecycle.reset(bundle.files); }
       else if (bundle.hash !== retained.bundle.hash) retained.lifecycle.conflict();
     }
-    copy = retained; selected = retained.bundle; selectedKind = kind; files = structuredClone(retained.lifecycle.current); baseline = structuredClone(retained.lifecycle.baseline); hash = retained.bundle.hash; conflict = retained.lifecycle.state === 'conflict'; selectedNode = ''; role = 'source';
+    copy = retained; selected = retained.bundle; selectedKind = kind; files = structuredClone(retained.lifecycle.current); baseline = structuredClone(retained.lifecycle.baseline); hash = retained.bundle.hash; conflict = retained.lifecycle.state === 'conflict'; selection.invalidateProjection(); selection = retained.selection; role = 'source';
     find('[data-work]').hidden = false; find<HTMLSelectElement>('[data-file]').value = role; find<HTMLTextAreaElement>('[data-source]').value = files.source;
     renderList(); changed();
     find('[data-change-shell]').hidden = kind !== 'page';
@@ -609,32 +1001,52 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
   })));
   find('[data-file]').addEventListener('change', () => { role = find<HTMLSelectElement>('[data-file]').value as keyof ArtifactFiles; find<HTMLTextAreaElement>('[data-source]').value = files[role]; });
   find('[data-source]').addEventListener('input', () => { files[role] = find<HTMLTextAreaElement>('[data-source]').value; changed(`source:${role}`); });
-  find('[data-nodes]').addEventListener('change', () => { invalidateCard('SELECTION_CHANGED', true); selectedNode = find<HTMLSelectElement>('[data-nodes]').value; renderInspector(); evaluateCard(); });
-  find('[data-root]').addEventListener('click', () => { invalidateCard('SELECTION_CHANGED', true); selectedNode = ''; renderStructure(); evaluateCard(); });
-  target.querySelectorAll<HTMLButtonElement>('[data-move]').forEach(button => button.addEventListener('click', safe(() => { files.source = moveNode(files.source, selectedNode, button.dataset.move as 'up' | 'down'); find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed(); })));
+  const structureSelector = find<HTMLSelectElement>('[data-nodes]');
+  function selectStructureNode(id: string): void {
+    if (!active || disposed || target.hidden || !target.isConnected || !selection.select(id)) return;
+    const started = performance.now();
+    invalidateCard('SELECTION_CHANGED', true);
+    structureSelector.value = id;
+    renderInspector();
+    traceBuilder('structure-inspector-dom-ready', { duration: performance.now() - started });
+    evaluateCard();
+  }
+  structureSelector.addEventListener('change', () => selectStructureNode(structureSelector.value));
+  find('[data-root]').addEventListener('click', () => selectStructureNode(''));
+  target.querySelectorAll<HTMLButtonElement>('[data-move]').forEach(button => button.addEventListener('click', safe(() => { const next=moveNode(files.source, selection.nodeId, button.dataset.move as 'up' | 'down'); if (next===files.source) throw new Error('No sibling in that direction.'); files.source=next; find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed(); if (organized) status('Moved element '+button.dataset.move+'. Save to keep your changes.'); })));
   find('[data-duplicate-section]').addEventListener('click', safe(() => {
     if (selectedKind !== 'page') throw new Error('Duplicate section is available only for Page sections.');
-    const result = duplicateSection(files, selectedNode, workspace.packages);
-    files = result.files; selectedNode = result.selectedNode;
+    const result = duplicateSection(files, selection.nodeId, workspace.packages);
+    files = result.files; selectAfterEdit(result.selectedNode);
     find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed();
+    if (organized) status('Duplicated section. Save to keep your changes.');
   }));
   find('[data-add]').addEventListener('click', safe(() => {
     if (selectedKind === 'page' && workingMetadata().shellId) {
-      let container = parseSource(files.source).nodes.find(node => node.id === selectedNode);
+      let container = parseSource(files.source).nodes.find(node => node.id === selection.nodeId);
       while (container && !container.attributes['data-uip-region']) container = container.parent;
       if (!container) throw new Error('Add or select a Page Region before inserting content. Fixed surrounding content belongs to the Shell.');
     }
-    const [kind, ...rest] = find<HTMLSelectElement>('[data-insert]').value.split(':'); const reference = rest.join(':');
+    const parent = parseSource(files.source).nodes.find(node => node.id === selection.nodeId);
+    if (organized) { const refusal = insertionRefusal(parent); if (refusal) throw new Error(refusal); }
+    const choice = find<HTMLSelectElement>('[data-insert]');
+    const [kind, ...rest] = choice.value.split(':'); const reference = rest.join(':');
+    if (!reference) throw new Error('Choose an item to insert.');
     const pkg = workspace.packages.find(p => p.id === reference);
     const tag = kind === 'html' ? reference : kind === 'package' ? pkg!.tagName : 'uip-component';
     const ids = [`node_${crypto.randomUUID()}`, `node_${crypto.randomUUID()}`], childId = ids[1];
-    const parent = parseSource(files.source).nodes.find(node => node.id === selectedNode), parentReference = parent?.attributes['data-uip-component'];
+    const parentReference = parent?.attributes['data-uip-component'];
     const parentSlots = workspace.components.find(item => item.metadata?.componentId === parentReference)?.metadata?.public?.slots ?? workspace.packages.find(item => item.id === parentReference)?.definition?.runtime.slots.map(slot => slot.name);
     if (parentReference && !parentSlots?.length) throw new Error('This Component has no declared public insertion slots.');
     const slot = parentReference ? parentSlots![0] : undefined;
-    files.source = insertNode(files.source, tag, kind === 'html' ? undefined : reference, selectedNode || undefined, () => ids.shift()!, workspace.packages.some(item => item.id === parentReference) && slot === 'default' ? '' : slot);
+    files.source = insertNode(files.source, tag, kind === 'html' ? undefined : reference, selection.nodeId || undefined, () => ids.shift()!, workspace.packages.some(item => item.id === parentReference) && slot === 'default' ? '' : slot);
+    if (reference === '@ui-base/ui:uib-heading' && tag === 'uib-heading') {
+      const inserted = parseSource(files.source).nodes.find(item => item.id === childId);
+      if (inserted) files.source = files.source.slice(0,inserted.openEnd) + 'Heading' + files.source.slice(inserted.closeStart);
+    }
     if (tag === 'uip-slot') files.source = setNodeAttribute(files.source, childId, 'name', workingMetadata().public?.slots[0] ?? '');
-    selectedNode = childId; find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed();
+    selectAfterEdit(childId); find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed();
+    if (organized) status('Inserted ' + (choice.selectedOptions[0]?.textContent ?? tag) + '. Save to keep your changes.');
   }));
   find('[data-save]').addEventListener('click', safe(async () => {
     if (!copy) return; copy.saveRequest = transport.capture(); await copy.lifecycle.flush();
@@ -668,6 +1080,84 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     if (dirty() || conflict) throw new Error('Save or recover changes before deletion.'); if (!confirm('Move this artifact bundle to the Recycle Bin?')) return;
     await request(url(), { method: 'DELETE', body: JSON.stringify({ expectedHash: hash }) }); if (copy) { await copy.lifecycle.dispose(); copies.delete(`${selectedKind}:${selected!.locator}`); } copy = undefined; selected = undefined; find('[data-work]').hidden = true; workspace = await request<Workspace>(`${base}/visual-artifacts`); renderList(); status('Deleted');
   }));
+  function protectedSelection() {
+    const context = readCardContext(), metadata = copy?.bundle.metadata, lifecycle = copy?.lifecycle;
+    if (!import.meta.env.DEV || !active || disposed || !target.isConnected || target.hidden || selectedKind !== 'page' ||
+        !options.applicationId || !context || context.applicationId !== options.applicationId ||
+        context.page.owner.id !== options.applicationId || savedCardContextKey(context) !== originalCardContextKey ||
+        metadata?.kind !== 'page' || context.page.id !== metadata.artifactId || !metadata.route ||
+        !/^\/(?:[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*)?$/.test(metadata.route) ||
+        !lifecycle || lifecycle.dirty || lifecycle.inFlight || lifecycle.suspended || lifecycle.failure ||
+        lifecycle.state === 'conflict' || lifecycle.state === 'error' ||
+        !copy || copy.bundle.diagnostics.some(item => item.severity === 'error') ||
+        !/^[a-f0-9]{64}$/.test(copy.bundle.hash) || copy.bundle.hash !== hash) return;
+    const datasetId = savedProtectedDataset(metadata);
+    const key = options.applicationKey?.() ?? appKey;
+    if (!datasetId || key !== appKey) return;
+    return { applicationId: context.applicationId, key, route: metadata.route, pageId: metadata.artifactId,
+      savedHash: copy.bundle.hash, datasetId };
+  }
+  function clearProtectedPreview() {
+    protectedAttempt = undefined;
+    const link = target.querySelector<HTMLAnchorElement>('[data-protected-preview-link]');
+    if (link) { link.hidden = true; link.removeAttribute('href'); }
+    const feedback = target.querySelector('[data-protected-preview-status]');
+    if (feedback) feedback.textContent = '';
+    if (target.querySelector('[data-protected-preview]')) paintProtectedPreview();
+  }
+  function paintProtectedPreview() {
+    const button = find<HTMLButtonElement>('[data-protected-preview]');
+    button.hidden = !import.meta.env.DEV || !options.savedCardContext || selectedKind !== 'page';
+    button.disabled = !!protectedAttempt?.busy || !protectedSelection();
+  }
+  find('[data-protected-preview]').addEventListener('click', () => {
+    const selection = protectedSelection();
+    if (!selection || protectedAttempt?.busy) return;
+    clearProtectedPreview();
+    const attempt = { busy: true };
+    protectedAttempt = attempt;
+    const current = () => protectedAttempt === attempt &&
+      JSON.stringify(protectedSelection()) === JSON.stringify(selection);
+    const feedback = find('[data-protected-preview-status]');
+    feedback.textContent = 'Starting protected Preview.';
+    paintProtectedPreview();
+    void (async () => {
+      // The artifact transport limits POST to Page Shell actions. Use the existing
+      // session-bound transport for this fixed, separately authorized endpoint.
+      let scoped: Awaited<ReturnType<typeof specializedTransport>> | undefined;
+      try {
+        scoped = await specializedTransport({ applicationId: selection.applicationId }, clearProtectedPreview);
+        if (!current()) return;
+        const { applicationId, key, route, pageId, savedHash, datasetId } = selection;
+        const response = await scoped.request<{ url: string; applicationId: string; pageId: string; savedHash: string; datasetId: string }>(
+          '/api/apps/' + encodeURIComponent(key) + '/preview',
+          { method: 'POST', body: JSON.stringify({ pageId, savedHash, datasetId }) });
+        if (!current()) return;
+        if (response.applicationId !== applicationId || response.pageId !== pageId ||
+            response.savedHash !== savedHash || response.datasetId !== datasetId) {
+          throw new Error('Protected Preview returned a different Page, revision or Dataset.');
+        }
+        const address = protectedPreviewUrl(response.url, new URL(location.href), '/' + encodeURIComponent(key) + route);
+        const link = find<HTMLAnchorElement>('[data-protected-preview-link]');
+        link.href = address.href;
+        link.hidden = false;
+        feedback.textContent = 'Protected Preview is ready.';
+      } catch (error) {
+        if (current()) {
+          const code = (error as { code?: string }).code;
+          feedback.textContent = code === 'LOCAL_V1_PREVIEW_SOURCE_STALE' ? 'Saved Page changed. Reload it before opening protected Preview.'
+            : code === 'LOCAL_V1_PREVIEW_DATASET_UNAVAILABLE' ? 'Connect the saved Page Dataset before opening protected Preview.'
+            : 'Protected Preview could not be opened.';
+        }
+      } finally {
+        scoped?.dispose();
+        if (protectedAttempt === attempt) {
+          attempt.busy = false;
+          paintProtectedPreview();
+        }
+      }
+    })();
+  });
   async function showPreview(reveal = false): Promise<void> {
     if (!active || disposed) return;
     if (dirty() || conflict || copy?.lifecycle.failure || copy?.lifecycle.suspended) throw new Error(copy?.lifecycle.failure ?? 'Save source before previewing.');
@@ -678,7 +1168,8 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     const heading = document.createElement('h3'); heading.textContent = 'Saved Design Preview';
     const feedback = document.createElement('p'); feedback.setAttribute('role', 'status'); feedback.textContent = 'Loading saved design preview…';
     host.append(heading, feedback);
-    find('[data-diagnostics]').before(host);
+    if (organized) organized.showDesign();
+    else find('[data-diagnostics]').before(host);
     preview?.remove(); preview = document.createElement('iframe'); preview.title = 'Nonpersisting Visual Artifact design preview'; preview.src = '/visual-preview.html'; preview.style.cssText = 'width:100%;min-height:500px;border:1px solid #ccc';
     if (!active || disposed || !preview) return;
     const frame = preview, previewApplicationKey = options.applicationKey?.() ?? appKey;
@@ -741,11 +1232,17 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
         const disk = list(selectedKind).find(b => b.locator === selected!.locator);
         if (!disk || disk.hash !== hash) {
           if (dirty()) { copy?.lifecycle.conflict(); changed(); }
-          else if (disk) { const node = selectedNode; open(disk, selectedKind); selectedNode = node; renderStructure(); status('Reloaded external source changes'); }
+          else if (disk) { open(disk, selectedKind); status('Reloaded external source changes'); }
           else { conflict = true; status('Artifact was removed externally. Download recovery before changing selection.'); }
         } else if (!dirty() && !conflict && selected.metadata?.shellId && (dependenciesChanged || event)) { renderStructure(); paintPreview(); }
       }
-    } catch (error) { status(String(error)); } finally { polling = false; }
+    } catch (error) {
+      const failure=error as {status?:number};
+      if (options.focusedPageAuthority && active && (failure.status===401 || failure.status===403)) {
+        options.onWorkspaceReadDenied?.();
+      }
+      status(String(error));
+    } finally { polling = false; }
   }
   workspace = structuredClone(options.workspace ?? await request<Workspace>(`${base}/visual-artifacts`)); renderList(); status('Select or create a Visual Artifact');
   if (options.initial) { find('[data-enable-composition]').hidden = true; find('[data-artifacts]').parentElement!.hidden = true; const bundle = list(options.initial.kind).find(b => b.locator === options.initial!.locator); if (!bundle) throw new Error('Artifact unavailable.'); open(bundle, options.initial.kind); }
@@ -754,34 +1251,42 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
   // Standalone editors retain their source watcher.
   const timer = options.initial ? undefined : setInterval(() => { void refresh(); }, 3000);
   const resumeRefresh = () => { if (document.visibilityState !== 'hidden') void refresh(); };
-  window.addEventListener('focus', resumeRefresh);
+  if (!options.focusedPageAuthority) window.addEventListener('focus', resumeRefresh);
   document.addEventListener('ui-platform-workspace-change', refresh);
-  const unsubscribeCardContext = options.savedCardContext?.subscribe(() => invalidateCard('CONTEXT_CHANGED')) ?? (() => {});
+  const unsubscribeCardContext = options.savedCardContext?.subscribe(() => { canvasAdmission?.stop(); canvas?.invalidate(); invalidateCard('CONTEXT_CHANGED'); }) ?? (() => {});
   document.addEventListener('visibilitychange', cardVisibility);
   return {
     savedCardTarget,
     state: () => ({ dirty: [...copies.values()].some(item => item.lifecycle.dirty), pending: saving || operations > 0, conflict }),
-    deactivate() { invalidateCard('NOT_ACTIVE'); active = false; preview?.remove(); preview = undefined; previewSession = ''; mountedPreview = undefined; previewPhase = 'unavailable'; paintPreview(); },
-    suspend() { invalidateCard('SUSPENDED'); actionDrafts.clear(); for (const item of copies.values()) item.lifecycle.suspend(); target.hidden = true; },
-    focus(next: Workspace, navigation: { node?: string; section?: string } = {}) {
+    deactivate() { canvasAdmission?.stop(); canvas?.invalidate(); selection.invalidateProjection(); organized?.cancelRemoval(); invalidateCard('NOT_ACTIVE'); active = false; preview?.remove(); preview = undefined; previewSession = ''; mountedPreview = undefined; previewPhase = 'unavailable'; paintPreview(); },
+    suspend() { canvasAdmission?.stop(); canvas?.invalidate(); selection.invalidateProjection(); organized?.cancelRemoval(); invalidateCard('SUSPENDED'); actionDrafts.clear(); for (const item of copies.values()) item.lifecycle.suspend(); target.hidden = true; },
+    focus(next: Workspace, navigation: { node?: string; section?: string } = {}, unchanged = false) {
       if (disposed) return;
       invalidateCard('SELECTION_CHANGED', true);
+      if (unchanged && !navigation.node && !navigation.section && selected && !target.hidden) {
+        active = true; copy?.lifecycle.resume(); paintPreview(); admitCanvas(); canvas?.refresh();
+        return;
+      }
       workspace = structuredClone(next);
       const disk = list(selectedKind).find(b => b.locator === selected?.locator);
       if (!disk) throw new Error('Artifact unavailable.');
       if (disk.hash !== hash && !copy?.lifecycle.inFlight) {
         if (dirty()) { copy?.lifecycle.conflict(); changed(); }
-        else { const node = selectedNode, section = role; open(disk, selectedKind); selectedNode = node; role = section; }
+        else { const section = role; open(disk, selectedKind); role = section; }
       }
       active = true;
       target.hidden = false; copy?.lifecycle.resume(); paintPreview();
-      if (navigation.node !== undefined) selectedNode = navigation.node;
-      if (navigation.section && ['source', 'css', 'metadata', 'fixtures', 'code'].includes(navigation.section)) role = navigation.section as keyof ArtifactFiles;
+      if (navigation.node !== undefined) { readStructure(); selection.select(navigation.node); }
+      if (navigation.section && ['source', 'css', 'metadata', 'fixtures', 'code'].includes(navigation.section)) {
+        role = navigation.section as keyof ArtifactFiles;
+        organized?.showSource();
+      }
       find<HTMLSelectElement>('[data-file]').value = role;
       find<HTMLTextAreaElement>('[data-source]').value = files[role];
       try { renderStructure(); } catch { status('Invalid local source retained. Repair source before using structured controls.'); }
+      admitCanvas();
       if (navigation.node !== undefined) evaluateCard();
     },
-    async dispose() { disposed = true; active = false; if (!cardTerminal) { cardTerminal = true; cardEpoch++; cardSourceGeneration++; cardPending = false; cardCompletion = undefined; publishCard({ state: 'unavailable', reason: 'DISPOSED', generation: cardGenerations(), target: null }); } unsubscribeCardContext(); window.removeEventListener('message', previewFeedback); document.removeEventListener('visibilitychange', cardVisibility); cardListeners.clear(); clearInterval(timer); window.removeEventListener('focus', resumeRefresh); document.removeEventListener('ui-platform-workspace-change', refresh); unprotect(); transport.dispose(); await Promise.all([...copies.values()].map(item => item.lifecycle.dispose())); preview?.remove(); target.replaceChildren(); },
+    async dispose() { target.removeEventListener("uib-workspace-editor-attached",admitCanvas); canvasAdmission?.stop(); canvas?.dispose(); selection.invalidateProjection(); organized?.cancelRemoval(); clearProtectedPreview(); disposed = true; active = false; if (!cardTerminal) { cardTerminal = true; cardEpoch++; cardSourceGeneration++; cardPending = false; cardCompletion = undefined; publishCard({ state: 'unavailable', reason: 'DISPOSED', generation: cardGenerations(), target: null }); } unsubscribeCardContext(); window.removeEventListener('message', previewFeedback); document.removeEventListener('visibilitychange', cardVisibility); cardListeners.clear(); clearInterval(timer); window.removeEventListener('focus', resumeRefresh); document.removeEventListener('ui-platform-workspace-change', refresh); unprotect(); transport.dispose(); await Promise.all([...copies.values()].map(item => item.lifecycle.dispose())); preview?.remove(); target.replaceChildren(); },
   };
 }

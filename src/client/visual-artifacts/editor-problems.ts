@@ -2,12 +2,13 @@ import type {Diagnostic} from '@ui-platform/visual-artifacts';
 
 /** Local presentation only; saved-baseline and draft diagnostics never share groups. */
 interface ProblemsInput {
-  saved: Diagnostic[]; local: Diagnostic[]; revision?: string;
+  saved: Diagnostic[]; local: Diagnostic[]; dependency?: Diagnostic[]; revision?: string;
   targets: Map<string,string>; select: (node: string) => boolean;
 }
-export function groupEditorProblems(input: Pick<ProblemsInput,'saved'|'local'|'revision'>) {
+export function groupEditorProblems(input: Pick<ProblemsInput,'saved'|'local'|'revision'|'dependency'>) {
   const contexts = [
     {name:'Local draft structure',key:'local',revision:'current draft',items:input.local,note:'HTML structure findings only; this is not complete Page validation.'},
+    ...(input.dependency?.length ? [{name:'Current dependencies',key:'dependency',revision:'current access',items:input.dependency,note:'Findings for dependencies available to the active editor.'}] : []),
     {name:'Saved baseline',key:'saved',revision:input.revision ?? 'revision unavailable',items:input.saved,note:'Findings retained with the saved baseline; they may differ from the current draft.'},
   ];
   return contexts.map(context => {

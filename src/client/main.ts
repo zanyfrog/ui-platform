@@ -11,7 +11,13 @@ import '@ui-base/tour-ui';
 import '@ui-base/assets';
 import '@ui-base/ui-layout';
 import './styles.css';
-import type { DiscoveredApp, TemplateDefinition, TemplateSettingDefinition } from '../shared/types';
+import './platform-manager.css';
+import { traceBuilder, tracePaint } from './builder-workspace/performance-trace.js';
+import { iconAction } from './components/compact-workspace';
+import { toolDisclosure } from './components/tool-disclosure';
+import { contextualMenu } from './components/ui-context-menu';
+import { mountListView, type ListColumn, type ListViewState } from './components/list-view';
+import type { ApplicationSummary, DiscoveredApp, TemplateDefinition, TemplateSettingDefinition } from '../shared/types';
 import { mountBuilder, parkBuilder } from './builder';
 import { mountCompositionManager } from './visual-artifacts/composition-manager';
 import { presentationSession } from './artifact-editor/presentation-session';
@@ -21,31 +27,37 @@ import { mountAppPackages, mountGlobalPackages } from './packages-ui';
 const root = document.querySelector<HTMLDivElement>('#app');
 if (!root) throw new Error('Missing #app root.');
 
+let destroyUx11: (() => void) | undefined;
+let destroyPlatformLayout: (() => void) | undefined;
+let destroyApplicationsHeading: (() => void) | undefined;
 let artifactEditorMounted = false;
-let platformSettingsOpen = false;
+let currentView = 'applications';
+const platformComposition = import.meta.env.DEV ? await import('./ux11/platform-composition') : undefined;
+const toolsRegion = document.createElement('div');
+toolsRegion.className = 'platform-tools';
+const identityHeader = document.createElement('div');
+identityHeader.className = 'development-identity';
+const roleAdministrationTarget = document.createElement('div');
+const developerTools = toolDisclosure('Developer Tools', 'workspace-terminal', identityHeader);
+const securityTools = toolDisclosure('Security Administration', 'workspace-lock', roleAdministrationTarget);
+developerTools.hidden = securityTools.hidden = true;
+toolsRegion.append(developerTools, securityTools);
+let platformCapabilities: Record<string, boolean> | undefined;
+const automationPanel = document.createElement('section');
+automationPanel.hidden = true;
+let automationCleanup: Awaited<ReturnType<typeof import('./automation/editor')['mountAutomationEditor']>> | undefined;
+let automationIdentity = 0;
 if (import.meta.env.DEV) {
   const { mountDevelopmentIdentity } = await import('./artifact-editor/identity-selector');
-  const identityHeader = document.createElement('div');
-  identityHeader.className = 'development-identity';
-  root.before(identityHeader);
-  await mountDevelopmentIdentity(identityHeader);
+  await mountDevelopmentIdentity(identityHeader, mayCloseAutomation, roleAdministrationTarget);
+  developerTools.hidden = !identityHeader.hasChildNodes();
+  securityTools.hidden = !roleAdministrationTarget.hasChildNodes();
   const { startPlatformSettings } = await import('./platform-settings.js');
-  await startPlatformSettings();
-  const automationButton = document.createElement('button'); automationButton.textContent = 'Manage Triggers and Workflows';
-  const automationPanel = document.createElement('div'); automationPanel.hidden = true; root.before(automationButton, automationPanel);
-  let automationCleanup: ((() => Promise<void>) & { state: () => { dirty: boolean; pending: boolean; conflict?: boolean } }) | undefined;
-  automationButton.onclick = async () => {
-    if (automationCleanup) {
-      const state = automationCleanup.state();
-      if (state.pending || (state.dirty || state.conflict) && !confirm('Discard retained automation drafts and close this editor session?')) return;
-      await automationCleanup(); automationCleanup = undefined; automationPanel.hidden = true; return;
-    }
-    automationPanel.hidden = false;
-    try { const { mountAutomationEditor } = await import('./automation/editor'); automationCleanup = await mountAutomationEditor(automationPanel); }
-    catch (error) { automationPanel.textContent = String(error); }
-  };
+  await startPlatformSettings(identityHeader);
+  await refreshPlatformCapabilities();
   const { editorSessionSnapshot } = await import('./artifact-editor/session');
   if (editorSessionSnapshot()?.fixtures.length) {
+    root.before(toolsRegion);
     const { mountArtifactEditor } = await import('./artifact-editor/shell');
     await import('./artifact-editor/editor.css');
     mountArtifactEditor(root);
@@ -53,16 +65,42 @@ if (import.meta.env.DEV) {
   }
 }
 
-let apps: DiscoveredApp[] = [];
+async function refreshPlatformCapabilities() {
+  const generation = automationIdentity;
+  const result = await fetch('/api/development-identity/status', { cache: 'no-store' })
+    .then(async response => response.ok ? await response.json() : undefined).catch(() => undefined);
+  if (generation === automationIdentity) platformCapabilities = result?.authenticated ? result.capabilities : undefined;
+}
+
+let apps: ApplicationSummary[] = [];
 let templates: TemplateDefinition[] = [];
 let currentKey: string | null = null;
 let keyWasEdited = false;
-let currentSearch = '';
+function appName(app: Pick<DiscoveredApp, 'name' | 'key'>) { return String(app.name || '').trim() || app.key; }
+
+const applicationColumns: readonly ListColumn<ApplicationSummary>[] = [
+  { id: 'name', label: 'Application', required: true, value: appName, render: app => {
+    const open = document.createElement('button');
+    open.type = 'button'; open.dataset.app = app.key;
+    open.textContent = appName(app); open.title = 'Open ' + appName(app);
+    open.onclick = () => void openListedApp(app);
+    return open;
+  } },
+  { id: 'status', label: 'Status', value: app => app.status },
+  { id: 'template', label: 'Template', value: app => templates.find(template => template.id === app.template)?.name ?? app.template },
+  { id: 'readiness', label: 'Source status', value: app => app.valid ? 'Ready' : app.issueCount + (app.issueCount === 1 ? ' issue' : ' issues') },
+  { id: 'version', label: 'Template version', value: app => app.templateVersion, initiallyHidden: true },
+  { id: 'key', label: 'URL key', value: app => app.key, initiallyHidden: true },
+];
+const listState: ListViewState = {
+  query: '', sort: 'name', descending: false,
+  hidden: new Set(applicationColumns.filter(column => column.initiallyHidden).map(column => column.id)),
+};
 
 async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, { headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) }, ...init });
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload.error ?? `Request failed: ${response.status}`);
+  if (!response.ok) throw Object.assign(new Error(payload.error ?? `Request failed: ${response.status}`), { status: response.status });
   return payload as T;
 }
 
@@ -75,18 +113,6 @@ function setPath(obj: any, path: string, value: any): void {
   const parts = path.split('.'); let current = obj;
   for (const part of parts.slice(0,-1)) current = current[part] ??= {};
   current[parts.at(-1)!] = value;
-}
-
-function validCustomElementName(value: unknown): value is string {
-  return typeof value === 'string' && /^[a-z][a-z0-9.-]*-[a-z0-9.-]*$/.test(value);
-}
-
-async function loadAppInfoComponents(): Promise<void> {
-  await Promise.all(apps.map(async (app) => {
-    const component = app.appServices?.components?.appInfo;
-    if (!component?.bundle || !validCustomElementName(component.tag) || customElements.get(component.tag)) return;
-    await import(/* @vite-ignore */ component.bundle);
-  }));
 }
 
 function icon(name: string): string {
@@ -108,132 +134,241 @@ function actionButton(action: string, label: string, options: { disabled?: boole
   return `<button class="${classes}" type="${type}" data-action="${esc(action)}"${options.disabled ? ' disabled' : ''}>${options.icon ? icon(options.icon) : ''}<span>${esc(label)}</span></button>`;
 }
 
-function filteredApps(): DiscoveredApp[] {
-  const query = currentSearch.trim().toLowerCase();
-  if (!query) return apps;
-  return apps.filter((app) => [app.name, app.key, app.status].some((value) => String(value ?? '').toLowerCase().includes(query)));
-}
-
-function homeAppsMarkup(): string {
-  const visibleApps = filteredApps();
-  return visibleApps.length ? `<div class="app-tiles">${visibleApps.map(appInfoTile).join('')}</div>` : '<p class="empty-state">No matching applications yet.</p>';
-}
-
-function appInfoTile(app: DiscoveredApp): string {
-  const component = app.appServices?.components?.appInfo;
-  if (component?.bundle && validCustomElementName(component.tag)) {
-    return `
-      <div class="app-tile app-info-tile">
-        <${component.tag} info-url="/api/apps/${esc(app.key)}/info?origin=${esc(encodeURIComponent(window.location.origin))}"></${component.tag}>
-        <button class="tile-action" data-app="${esc(app.key)}">Manage</button>
-      </div>
-    `;
-  }
-
-  return `
-    <button class="app-tile" data-app="${esc(app.key)}">
-      <span class="app-tile-icon">${esc(appInitial(app))}</span>
-      <strong>${esc(app.name)}</strong>
-      <span>/${esc(app.key)}</span>
-      <small>${esc(app.status)} - ${app.valid ? 'ready' : `${app.issues.length} issue${app.issues.length === 1 ? '' : 's'}`}</small>
-    </button>
-  `;
-}
-
 async function refresh(): Promise<void> {
-  [apps, templates] = await Promise.all([api<DiscoveredApp[]>('/api/apps'), api<TemplateDefinition[]>('/api/templates')]);
+  const generation = automationIdentity;
+  const [nextApps, nextTemplates] = await Promise.all([
+    api<ApplicationSummary[]>('/api/apps?manager=true'),
+    api<TemplateDefinition[]>('/api/templates'),
+  ]);
+  if (generation !== automationIdentity) return;
+  apps = nextApps;
+  templates = nextTemplates;
 }
 
-function sidebar(): string {
-  return `
-    <aside class="sidebar-shell">
-      <button class="brand-lockup" type="button" data-action="home" aria-label="Modular UI Platform home">
-        <span class="brand-mark">M</span>
-        <span><small>MODULAR</small><strong>UI Platform</strong></span>
-      </button>
-      <uib-menu class="side-menu" label="Platform navigation" open breakpoint="1px">
-        <uib-menuitem name="applications" active data-action="home">${icon('menu')}<span>Applications</span></uib-menuitem>
-        <uib-menuitem name="packages" data-action="packages">${icon('info')}<span>Packages</span></uib-menuitem>
-        <uib-menuitem name="templates" disabled>${icon('calendar')}<span>Templates</span></uib-menuitem>
-        <uib-menuitem name="settings" ${import.meta.env.DEV ? 'data-action="platform-settings"' : 'disabled'}>${icon('chevron-down')}<span>Settings</span></uib-menuitem>
-      </uib-menu>
-      <div class="sidebar-user">
-        <span class="user-avatar">U</span>
-        <span><strong>User</strong><small>user@example.com</small></span>
-        ${icon('chevron-down')}
-      </div>
-    </aside>`;
+function iconNode(name: string) {
+  const image = document.createElement('uib-icon');
+  image.setAttribute('name', name);
+  image.setAttribute('decorative', '');
+  return image;
 }
 
-function shell(content: string, applicationListControls = true): void {
-  parkBuilder();
-  root!.innerHTML = `
-    <main class="shell">
-      ${sidebar()}
-      <section class="workspace">
-        ${applicationListControls ? `<header class="topbar">
-          <uib-forms-textbox class="global-search" name="applicationSearch" label="Search applications" placeholder="Search applications..." value="${esc(currentSearch)}"></uib-forms-textbox>
-          ${actionButton('new', 'New Application', { variant: 'primary' })}
-        </header>` : ''}
-        ${content}
-      </section>
-    </main>`;
-  bindCommon();
-}
-
-function bindCommon(): void {
-  root!.querySelector('[data-action="new"]')?.addEventListener('click', renderCreate);
-  root!.querySelector('[data-action="home"]')?.addEventListener('click', () => renderHome());
-  root!.querySelector('[data-action="packages"]')?.addEventListener('click', () => renderPackages());
-  const showPlatformSettings = async () => {
-    if (import.meta.env.DEV) {
-      platformSettingsOpen = true; currentKey = null;
-      shell('<div data-platform-settings></div>');
-      const { mountPlatformSettings } = await import('./platform-settings.js');
-      const target = root!.querySelector<HTMLElement>('[data-platform-settings]'); if (target) mountPlatformSettings(target);
+async function openListedApp(app: ApplicationSummary, preview = false) {
+  try { await renderApp(app.key, preview); }
+  catch {
+    if (currentKey === app.key && currentView === 'applications') {
+      currentKey = null;
+      listStatus('This Application could not be opened. Refresh the list and check your access.');
     }
+  }
+}
+
+async function exportApplication(key: string) {
+  const out = await api<{ url: string; downloadName: string }>(`/api/apps/${encodeURIComponent(key)}/export`, { method: 'POST' });
+  const link = document.createElement('a');
+  link.href = out.url;
+  link.download = out.downloadName;
+  link.click();
+}
+
+async function removeApplication(app: Pick<DiscoveredApp, 'name' | 'key'>) {
+  if (!confirm(`Move ${appName(app)} to the operating system Trash/Recycle Bin?`)) return false;
+  await api(`/api/apps/${encodeURIComponent(app.key)}`, { method: 'DELETE' });
+  return true;
+}
+
+function listStatus(message: string) {
+  const status = root!.querySelector('[data-list-feedback]');
+  if (status) status.textContent = message;
+}
+
+function listAction(run: () => Promise<void>, failure: string) {
+  return () => void run().catch(() => listStatus(failure));
+}
+
+async function applicationAccess(key: string, expectedId: string) {
+  if (identityHeader.dataset.developmentMode !== 'v1') return { preview: true, remove: true, editSettings: true };
+  const rows = await api<ApplicationSummary[]>('/api/apps?manager=true&selected=' + encodeURIComponent(key));
+  return rows.find(row => row.key === key && row.appId === expectedId)?.managerActions;
+}
+
+function mayCloseAutomation() {
+  const state = automationCleanup?.state();
+  if (!state) return true;
+  if (state.pending) {
+    alert('An automation operation is in progress. Wait for it to finish before closing the editor or switching identity.');
+    return false;
+  }
+  return !(state.dirty || state.conflict) || confirm('Discard retained automation drafts and close this editor session?');
+}
+
+async function closeAutomation() {
+  const cleanup = automationCleanup;
+  automationCleanup = undefined;
+  if (cleanup) await cleanup();
+  automationPanel.hidden = true;
+}
+
+async function openPlatformSettings() {
+  if (!import.meta.env.DEV) return;
+  currentKey = null;
+  currentView = 'settings';
+  shell('<div data-platform-settings></div>');
+  const { mountPlatformSettings } = await import('./platform-settings.js');
+  const target = root!.querySelector<HTMLElement>('[data-platform-settings]');
+  if (target) mountPlatformSettings(target);
+}
+
+async function toggleAutomation() {
+  if (currentView === 'automation') {
+    if (mayCloseAutomation()) { await closeAutomation(); renderHome(); }
+    return;
+  }
+  if (!platformCapabilities?.['ui.platform.automation.admin']) return;
+  currentKey = null;
+  currentView = 'automation';
+  shell('<div data-platform-automation></div>');
+  root!.querySelector('[data-platform-automation]')?.append(automationPanel);
+  automationPanel.hidden = false;
+  if (automationCleanup) return;
+  const generation = automationIdentity;
+  const editor = document.createElement('div');
+  automationPanel.innerHTML = '<h1>Platform Automation</h1>';
+  automationPanel.append(editor);
+  editor.setAttribute('aria-busy', 'true');
+  try {
+    const { mountAutomationEditor } = await import('./automation/editor');
+    const cleanup = await mountAutomationEditor(editor);
+    if (generation !== automationIdentity) await cleanup();
+    else automationCleanup = cleanup;
+  } catch { editor.textContent = 'Platform Automation is unavailable for this session. Verify your access and try again.'; }
+  finally { editor.removeAttribute('aria-busy'); }
+}
+
+function renderUserPreferences() {
+  currentKey = null;
+  currentView = 'preferences';
+  shell('<h1>User Preferences</h1><p>Application list columns, search and sorting apply to this browser session.</p>');
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = 'Configure Application list columns';
+  button.onclick = () => {
+    renderHome();
+    const columns = root!.querySelector<HTMLDetailsElement>('.list-view-chooser');
+    if (columns) { columns.open = true; columns.querySelector('summary')?.focus(); }
   };
-  root!.querySelector('[data-action="platform-settings"]')?.addEventListener('click', () => void showPlatformSettings());
-  root!.querySelector('uib-menu.side-menu')?.addEventListener('uib-menuitem-select', (event) => {
-    const target = event.target as HTMLElement;
-    const action = target.closest<HTMLElement>('[data-action]')?.dataset.action;
-    if (action === 'home') renderHome();
-    if (action === 'packages') renderPackages();
-    if (action === 'platform-settings') void showPlatformSettings();
-  });
-  root!.querySelector<HTMLElement>('.global-search')?.addEventListener('input', (event) => {
-    const detail = (event as unknown as CustomEvent).detail as { newValue?: unknown } | undefined;
-    currentSearch = String(detail?.newValue ?? (event.target as any).value ?? '');
-    if (!currentKey) {
-      const region = root!.querySelector<HTMLElement>('#appTilesRegion');
-      if (region) {
-        region.innerHTML = homeAppsMarkup();
-        bindAppRows();
-      }
-    }
-  });
-  bindAppRows();
+  root!.querySelector('.platform-content')?.append(button);
 }
 
-function bindAppRows(): void {
-  root!.querySelectorAll<HTMLElement>('[data-app]').forEach((el) => el.addEventListener('click', () => void renderApp(el.dataset.app!)));
+function shell(content: string, platformScope = true): void {
+  parkBuilder();
+  destroyUx11?.(); destroyUx11 = undefined;
+  destroyApplicationsHeading?.(); destroyApplicationsHeading = undefined;
+  destroyPlatformLayout?.(); destroyPlatformLayout = undefined;
+  const navigation = document.createElement('header');
+  navigation.className = 'platform-navigation';
+  navigation.innerHTML = `<button class="brand-lockup" type="button" aria-label="Modular UI Platform home">
+    <span class="brand-mark">M</span><strong>UI Platform</strong></button>
+    <uib-menu label="Platform navigation" open breakpoint="320px"></uib-menu>`;
+  navigation.querySelector('button')!.onclick = () => renderHome();
+  const menu = navigation.querySelector('uib-menu')!;
+  const addEntry = (label: string, iconName: string, run: () => void, view: string) => {
+    const item = document.createElement('uib-menuitem');
+    item.setAttribute('name', view);
+    item.toggleAttribute('active', currentView === view);
+    item.append(iconNode(iconName), document.createTextNode(label));
+    item.addEventListener('uib-menuitem-select', run);
+    menu.append(item);
+  };
+  addEntry('Applications', 'menu', () => renderHome(), 'applications');
+  addEntry('Packages', 'info', () => renderPackages(), 'packages');
+  if (platformCapabilities?.['ui.platform.automation.admin'])
+    addEntry('Platform Automation', 'workspace-terminal', () => void toggleAutomation(), 'automation');
+  const settings = [{ label: 'User Preferences', run: renderUserPreferences }];
+  if (import.meta.env.DEV && !developerTools.hidden)
+    settings.unshift({ label: 'Platform Settings', run: () => void openPlatformSettings() });
+  navigation.append(contextualMenu('Settings', settings, 'workspace-gear'));
+  const workspace = document.createElement('section');
+  workspace.className = 'platform-content';
+  workspace.innerHTML = content;
+  if (platformScope && platformComposition) {
+    const layout = platformComposition.mountPlatformLayout(navigation, toolsRegion, workspace);
+    root!.replaceChildren(layout.host);
+    destroyPlatformLayout = layout.destroy;
+  } else root!.replaceChildren(navigation, toolsRegion, workspace);
 }
 
 function renderHome(updateUrl = true): void {
-  platformSettingsOpen = false;
+  currentView = 'applications';
   currentKey = null;
   if (updateUrl && window.location.pathname !== '/') window.history.pushState({}, '', '/');
-  const appTiles = homeAppsMarkup();
-  shell(`
-    <div class="breadcrumb"><button type="button" data-action="home">Applications</button></div>
-    <uib-panel class="content-panel home-panel" heading="Applications">
-      <p class="note">Select an application or create a new one. Valid folders copied manually into <code>Modular/apps/</code> are discovered automatically.</p>
-      <div id="appTilesRegion">${appTiles}</div>
-    </uib-panel>`);
-  void loadAppInfoComponents();
+  shell('<div class="platform-list-heading"></div><p class="platform-management-status" data-list-feedback role="status"></p><div id="appTilesRegion"></div>');
+  tracePaint('platform-list-painted');
+  const heading = root!.querySelector<HTMLElement>('.platform-list-heading')!;
+  if (platformComposition) {
+    const page = platformComposition.mountApplicationsHeading();
+    heading.append(page.host);
+    destroyApplicationsHeading = page.destroy;
+  } else heading.innerHTML = '<h1>Applications</h1>';
+
+  const add = (label: string, image: string, run: () => void) => {
+    const command = document.createElement('button');
+    command.type = 'button'; command.tabIndex = -1; command.setAttribute('aria-hidden', 'true');
+    command.onclick = run;
+    heading.append(command, iconAction(command, image, label));
+  };
+  if (!import.meta.env.DEV || platformCapabilities?.['ui.platform.application.create'] || identityHeader.dataset.developmentMode !== 'v1')
+    add('Create Application', 'plus', renderCreate);
+  add('Refresh Applications', 'refresh', listAction(async () => {
+    await refresh();
+    if (currentView !== 'applications') return;
+    renderApplicationRows();
+    listStatus('Applications refreshed.');
+  }, 'Applications could not be refreshed.'));
+  renderApplicationRows();
+  if (identityHeader.dataset.developmentMode === 'v1' && !platformCapabilities)
+    listStatus('Select a development identity in Developer Tools to see authorized Applications.');
+}
+
+function renderApplicationRows() {
+  const target = root!.querySelector<HTMLElement>('#appTilesRegion');
+  if (!target) return;
+  mountListView(target, { label: 'Applications', columns: applicationColumns, rows: apps, state: listState,
+    columnsIcon: iconNode('workspace-columns'),
+    actions: app => {
+      const menu = contextualMenu('Actions for ' + appName(app), [
+        { label: 'Open', run: () => void openListedApp(app) },
+        { label: 'Export ZIP', run: listAction(() => exportApplication(app.key), 'Export is unavailable. Check your access and try again.') },
+      ]);
+      let loaded = false;
+      let checking = false;
+      menu.addEventListener('toggle', async () => {
+        if (!menu.open || loaded || checking) return;
+        checking = true;
+        const generation = automationIdentity;
+        listStatus('Checking available actions for ' + appName(app) + '…');
+        try {
+          const access = await applicationAccess(app.key, app.appId);
+          if (generation !== automationIdentity || !menu.isConnected) return;
+          loaded = true;
+          if (access?.preview) menu.addAction({ label: 'Preview', run: () => void openListedApp(app, true) });
+          if (access?.remove) menu.addAction({ label: 'Move to Trash', run: listAction(async () => {
+            if (!await removeApplication(app)) return;
+            await refresh();
+            renderApplicationRows();
+            listStatus('Application moved to Trash.');
+          }, 'Removal was refused or unavailable. Check your access and try again.') });
+          listStatus(access ? '' : 'Additional actions are unavailable for this Application.');
+        } catch {
+          if (generation === automationIdentity && menu.isConnected) listStatus('Additional actions could not be checked. Reopen the menu to retry.');
+        } finally { checking = false; }
+      });
+      return menu;
+    },
+  });
 }
 
 function renderPackages(updateUrl = true): void {
+  currentView = 'packages';
   currentKey = null;
   if (updateUrl && window.location.pathname !== '/packages') window.history.pushState({}, '', '/packages');
   shell(`
@@ -241,10 +376,12 @@ function renderPackages(updateUrl = true): void {
     <uib-panel class="content-panel" heading="Packages">
       <div id="packagesTarget"></div>
     </uib-panel>`);
+  root!.querySelector('.breadcrumb button')?.addEventListener('click', () => renderHome());
   void mountGlobalPackages(root!.querySelector<HTMLElement>('#packagesTarget')!);
 }
 
 function renderCreate(): void {
+  currentView = 'create';
   currentKey = null; keyWasEdited = false;
   const templateField = templates.length === 1
     ? `<uib-forms-display-field label="Template" display-value="${esc(templates[0].name)}"></uib-forms-display-field><input type="hidden" name="templateId" value="${esc(templates[0].id)}" />`
@@ -266,6 +403,7 @@ function renderCreate(): void {
         <div id="createError"></div>
       </uib-panel>
     </form>`);
+  root!.querySelector('.breadcrumb button')?.addEventListener('click', () => renderHome());
   const form = root!.querySelector<HTMLFormElement>('#createForm')!;
   const name = root!.querySelector<any>('#appName')!;
   const key = root!.querySelector<any>('#appKey')!;
@@ -289,9 +427,9 @@ function renderCreate(): void {
   });
 }
 
-function settingControl(def: TemplateSettingDefinition, settings: any): string {
+function settingControl(def: TemplateSettingDefinition, settings: any, editable = true): string {
   const value = getPath(settings, def.path);
-  const common = `data-setting="${esc(def.path)}" name="${esc(def.path)}" label="${esc(def.label)}" ${def.required?'required':''} ${def.help ? `help="${esc(def.help)}"` : ''}`;
+  const common = `${editable ? '' : 'disabled'} data-setting="${esc(def.path)}" name="${esc(def.path)}" label="${esc(def.label)}" ${def.required?'required':''} ${def.help ? `help="${esc(def.help)}"` : ''}`;
   if (def.type === 'boolean') return `<uib-checkbox ${common} ${value ? 'checked':''}></uib-checkbox>`;
   if (def.type === 'select') return `<uib-forms-select ${common} value="${esc(value ?? '')}" options="${esc((def.options ?? []).join(','))}"></uib-forms-select>`;
   if (def.type === 'multiline') return `<uib-forms-textarea ${common} value="${esc(value ?? '')}"></uib-forms-textarea>`;
@@ -489,13 +627,24 @@ async function mountPresentationEditor(target: HTMLElement, key: string): Promis
 }
 
 async function renderApp(key: string, startPreview = false): Promise<void> {
+  traceBuilder('application-selection');
   currentKey = key;
   const app = await api<any>(`/api/apps/${encodeURIComponent(key)}`);
+  if (currentKey !== key) return;
+  traceBuilder('application-retrieved');
+  const access = await applicationAccess(key, app.appId).catch(() => undefined);
+  const canEditSettings = access?.editSettings ?? false;
+  const canPreview = access?.preview ?? false;
+  const prototype = import.meta.env.DEV && app.key === key && ['synthetic-north','synthetic-south'].includes(key)
+    && ['56429', '56449', '56459', '56469', '56545', '56479', '56489', '56499','56509'].includes(location.port);
+  const ux11 = prototype ? await import('./ux11/prototype.js') : undefined;
+  if (currentKey !== key) return;
+  currentView = 'application';
   const defs: TemplateSettingDefinition[] = app.templateDefinition?.settings ?? [];
   let group = '';
   const controls = defs.map((def) => {
     const header = def.group && def.group !== group ? (group = def.group, `<div class="group">${esc(group)}</div>`) : '';
-    return header + settingControl(def, app.settings);
+    return header + settingControl(def, app.settings, canEditSettings);
   }).join('');
   shell(`
     <div class="breadcrumb"><button type="button" data-action="home">Applications</button><span>/</span><strong>${esc(app.name)}</strong></div>
@@ -527,12 +676,12 @@ async function renderApp(key: string, startPreview = false): Promise<void> {
       <uib-tab>${icon('info')}<span>Packages</span></uib-tab>
       <uib-tab>${icon('calendar')}<span>Presentation</span></uib-tab>
       <uib-tab>${icon('external-link')}<span>Preview</span></uib-tab>
-      <uib-tab>${icon('chevron-down')}<span>Settings</span></uib-tab>
+      <uib-tab>${icon('workspace-gear')}<span>Settings</span></uib-tab>
       <uib-tab-panel>
         <form id="settingsForm">
-          <uib-panel class="content-panel details-panel" heading="Application Details">
-            <button class="edit-button" slot="actions" type="button">${icon('info')}<span>Edit</span></button>
-            <div class="settings-grid">${controls}</div>
+          <uib-panel class="content-panel details-panel" heading="Application Settings">
+            <p class="note">${canEditSettings ? 'Editable for this Application.' : 'Read-only for this identity.'} Template-provided values appear as effective Application settings. The URL key is fixed at creation.</p>
+            <fieldset class="settings-grid" ${canEditSettings ? '' : 'disabled'}>${controls}</fieldset>
             <div class="actions">
               ${actionButton('save', 'Save Changes', { disabled: true, variant: 'primary', icon: 'check', type: 'submit' })}
               ${actionButton('preview', 'Current Preview', { variant: 'muted', icon: 'external-link' })}
@@ -558,11 +707,25 @@ async function renderApp(key: string, startPreview = false): Promise<void> {
         </uib-panel>
       </uib-tab-panel>
     </uib-tabs>`, false);
-  void mountBuilder(root!.querySelector<HTMLElement>('#builderTarget')!, { key: app.key, name: app.name, appId: app.appId });
-  void mountAppPackages(root!.querySelector<HTMLElement>('#appPackagesTarget')!, app.key);
-  void mountPresentation(root!.querySelector<HTMLElement>('#presentationTarget')!, app.key);
+  const builderTarget = root!.querySelector<HTMLElement>('#builderTarget')!;
+  const startBuilder = () => mountBuilder(builderTarget, { key: app.key, name: app.name, appId: app.appId });
+  if (!ux11) void startBuilder();
+  const packagesTarget=root!.querySelector<HTMLElement>('#appPackagesTarget')!;
+  const presentationTarget=root!.querySelector<HTMLElement>('#presentationTarget')!;
+  let designLoaded=false;
+  const openDesign=()=>{
+    if (designLoaded || !packagesTarget.isConnected) return;
+    designLoaded=true;
+    void mountAppPackages(packagesTarget,app.key);
+    void mountPresentation(presentationTarget,app.key);
+  };
+  if (!ux11 || new URLSearchParams(location.search).has('r2Baseline')) openDesign();
 
   const form = root!.querySelector<HTMLFormElement>('#settingsForm')!;
+  if (!ux11) {
+    const settingsPanel = root!.querySelector('uib-tabs.app-tabs > uib-tab-panel:last-child');
+    settingsPanel?.replaceChildren(form);
+  }
   form.querySelector<HTMLElement>('[data-action="save"]')!.hidden = true;
   const editing = await settingsSession(app, form, () => {
     const next = structuredClone(app.settings);
@@ -571,12 +734,19 @@ async function renderApp(key: string, startPreview = false): Promise<void> {
   }, value => {
     app.settings = structuredClone(value);
     form.querySelectorAll<any>('[data-setting]').forEach(el => { const next = getPath(value, el.dataset.setting!); if (el.localName === 'uib-checkbox') el.checked = Boolean(next); else if (el.value !== next) el.value = next; });
-  });
+  }, canEditSettings);
   const saveSettings = () => editing.flush();
   form.addEventListener('submit', event => { event.preventDefault(); void saveSettings(); });
 
   const tabs = root!.querySelector<any>('uib-tabs.app-tabs')!;
   const header = root!.querySelector<HTMLElement>('[data-app-header]')!;
+  const canRemove = access?.remove ?? false;
+  for (const [command, permitted] of [['preview', canPreview], ['delete', canRemove]] as const) {
+    for (const control of root!.querySelectorAll<HTMLButtonElement>(`[data-action="${command}"],[data-app-action="${command}"]`)) {
+      control.disabled = !permitted;
+      if (!permitted) control.hidden = true;
+    }
+  }
   const details = root!.querySelector<HTMLElement>('#application-header-details')!;
   const detailsToggle = root!.querySelector<HTMLButtonElement>('[data-app-details-toggle]')!;
   const showHeaderDetails = (expanded: boolean) => {
@@ -595,6 +765,10 @@ async function renderApp(key: string, startPreview = false): Promise<void> {
   let previewStarting = false;
   const preview = async () => {
     if (previewStarting) return;
+    if (!canPreview) {
+      root!.querySelector('#previewTarget')!.textContent = 'Preview is unavailable for this identity.';
+      return;
+    }
     const refreshPreview = editing.lifecycle.dirty || !!editing.lifecycle.inFlight;
     previewStarting = true;
     const target = root!.querySelector('#previewTarget')!;
@@ -623,15 +797,30 @@ async function renderApp(key: string, startPreview = false): Promise<void> {
     void preview();
   });
   root!.querySelector('[data-action="export"]')?.addEventListener('click', async () => {
-    try { const out = await api<{url:string;downloadName:string}>(`/api/apps/${encodeURIComponent(key)}/export`, { method:'POST' }); const a=document.createElement('a'); a.href=out.url; a.download=out.downloadName; a.click(); }
-    catch(error) { alert(error instanceof Error ? error.message : String(error)); }
+    try { await exportApplication(key); }
+    catch { alert('Export is unavailable. Check your access and try again.'); }
   });
   root!.querySelector('[data-action="delete"]')?.addEventListener('click', async () => {
-    if (!confirm(`Move ${app.name} to the operating system Trash/Recycle Bin?`)) return;
-    try { await api(`/api/apps/${encodeURIComponent(key)}`, { method:'DELETE' }); currentKey=null; await refresh(); renderHome(); }
-    catch(error) { alert(error instanceof Error ? error.message : String(error)); }
+    try { if (await removeApplication(app)) { currentKey = null; await refresh(); renderHome(); } }
+    catch { alert('Removal was refused or unavailable. Check your access and try again.'); }
   });
-  if (startPreview) {
+  root!.querySelector('.breadcrumb button')?.addEventListener('click', () => renderHome());
+  if (ux11) {
+    const mounted = ux11.mountUx11Prototype({ name: app.name, key, appId: app.appId, header, original: tabs,
+      canPreview, canRemove, openDesign, openPreview: () => void preview(), openApplicationNavigation: () => {
+        const openMenu = () => {
+          const menus=builderTarget.querySelector<HTMLDetailsElement>('details[data-group="Menus"]');
+          if (menus) { menus.open=true; menus.querySelector('summary')?.focus(); }
+        };
+        if (builderTarget.querySelector('details[data-group="Menus"]')) openMenu();
+        else void import('./builder-workspace/shell.js').then(({loadWorkspaceNavigation})=>loadWorkspaceNavigation()).then(openMenu).catch(()=>{});
+
+      },
+    });
+    destroyUx11 = mounted.destroy;
+    void startBuilder();
+    if (startPreview) mounted.showPreview();
+  } else if (startPreview) {
     tabs.selected = '4';
     void preview();
   }
@@ -640,9 +829,19 @@ async function renderApp(key: string, startPreview = false): Promise<void> {
 if (!artifactEditorMounted) {
 await refresh().catch(() => { apps = []; templates = []; });
 if (import.meta.env.DEV) window.addEventListener('ui-platform-development-identity-change', () => {
-  platformSettingsOpen = false;
-  currentKey = null; shell('<p>Select an authorized Application.</p>');
-  void refresh().catch(() => { apps = []; templates = []; }).finally(() => renderHome(false));
+  const generation = ++automationIdentity;
+  platformCapabilities = undefined;
+  listState.query = '';
+  listState.sort = 'name';
+  listState.descending = false;
+  listState.hidden = new Set(applicationColumns.filter(column => column.initiallyHidden).map(column => column.id));
+  void closeAutomation();
+  automationPanel.replaceChildren();
+  developerTools.open = securityTools.open = false;
+  currentKey = null; currentView = 'applications'; shell('<p>Loading authorized Applications.</p>');
+  void Promise.all([refreshPlatformCapabilities(), refresh()]).catch(() => { apps = []; templates = []; }).finally(() => {
+    if (generation === automationIdentity) renderHome(false);
+  });
 });
 if (window.location.pathname === '/packages') renderPackages(false);
 else renderHome(false);
@@ -655,9 +854,9 @@ events.addEventListener('artifact-change', event => {
   document.dispatchEvent(new CustomEvent('ui-platform-artifact-change', { detail: JSON.parse(event.data) }));
 });
 events.addEventListener('workspace-change', async () => {
-  await refresh();
+  try { await refresh(); } catch { return; }
   document.dispatchEvent(new CustomEvent('ui-platform-workspace-change'));
-  if (!currentKey && !platformSettingsOpen) renderHome();
+  if (!currentKey && currentView === 'applications') renderApplicationRows();
   // If a detail screen is open, leave current unsaved inputs alone; Vite preview itself handles source HMR.
 });
 }

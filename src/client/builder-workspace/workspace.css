@@ -18,3 +18,5 @@
 .workspace-editor .source-editor { width: 100%; box-sizing: border-box; }
 .workspace-editor pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 800px) { .workspace-layout { grid-template-columns: minmax(0, 1fr); } }
+
+.builder-workspace [role="tab"][data-loading] { box-shadow: inset 0 -2px 0 currentColor; }

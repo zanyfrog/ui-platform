@@ -57,10 +57,8 @@ export async function getAppPackageCatalog(key: string): Promise<AppPackageCatal
     const native = await nativeUiBaseEntry(platformRoot, appManifest.packages[nativeUiBaseName]);
     if (native) catalog.entries = [...catalog.entries.filter(entry => entry.name !== nativeUiBaseName), native].sort(sortPackages);
   }
-  if (appManifest.packages[nativeFormsName]) {
-    const native = await nativeUiBaseEntry(platformRoot, appManifest.packages[nativeFormsName], nativeFormsName);
-    if (native) catalog.entries = [...catalog.entries.filter(entry => entry.name !== nativeFormsName), native].sort(sortPackages);
-  }
+  const nativeForms = await nativeUiBaseEntry(platformRoot, appManifest.packages[nativeFormsName], nativeFormsName);
+  if (nativeForms) catalog.entries = [...catalog.entries.filter(entry => entry.name !== nativeFormsName), nativeForms].sort(sortPackages);
   return catalog;
 }
 

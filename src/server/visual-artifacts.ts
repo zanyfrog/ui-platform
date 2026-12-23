@@ -38,8 +38,7 @@ export class VisualArtifactService {
     }
     return realpath(current).catch(error => { if (error.code === 'ENOENT') return current; throw error; });
   }
-  async list(options: RoleBundleReadOptions = {}): Promise<ArtifactBundle[]> {
-    options = { ...options, recovery: 'refuse' };
+  private async locators(options: RoleBundleReadOptions): Promise<string[]> {
     await recoverRoleBundleRoot(this.root, options);
     const locators: string[] = [];
     const walk = async (dir: string, prefix = '') => {
@@ -51,8 +50,31 @@ export class VisualArtifactService {
       }
     };
     await walk(this.root);
+    return locators.sort();
+  }
+  /** Read only the metadata anchors from the authoritative, recovery-checked graph. */
+  async metadataIndex(options: RoleBundleReadOptions = {}) {
+    const locators = await this.locators({ ...options, recovery: 'refuse' });
+    const entries = [];
+    for (const locator of locators) {
+      const file = await this.file(locator);
+      const { metadata, diagnostics } = parseMetadata(await readFile(file,'utf8'));
+      if (metadata?.kind !== this.kind) diagnostics.push({ severity:'error', message:'Unexpected artifact kind.' });
+      const source = file.slice(0,-roles.metadata.length)+roles.source;
+      const fileInfo = await lstat(source).catch(error=>{ if (error.code==='ENOENT') return undefined; throw error; });
+      if (!fileInfo?.isFile() || fileInfo.isSymbolicLink() || !fileInfo.size) diagnostics.push({ severity:'error', message:'HTML source is missing or empty.' });
+      entries.push({ locator, metadata, diagnostics });
+    }
+    const ids = new Map<string,number>();
+    for (const entry of entries) if (entry.metadata) ids.set(entry.metadata.artifactId,(ids.get(entry.metadata.artifactId)??0)+1);
+    for (const entry of entries) if (entry.metadata && ids.get(entry.metadata.artifactId)!>1)
+      entry.diagnostics.push({severity:'error',message:'Duplicate permanent identity.'});
+    return entries;
+  }
+  async list(options: RoleBundleReadOptions = {}): Promise<ArtifactBundle[]> {
+    options = { ...options, recovery: 'refuse' };
+    const locators = await this.locators(options);
     const bundles: ArtifactBundle[] = [];
-    locators.sort();
     // Independent read-only role captures may run in a bounded batch. Each
     // retains its own Foundation lock/recovery; output remains locator-ordered.
     for (let offset = 0; offset < locators.length; offset += 4) {
@@ -205,11 +227,14 @@ export function pageEntry(): string {
   return `import source from './page.html?raw';\nimport css from './page.css?raw';\nimport metadata from './page.visual.json';\nimport * as functions from './page.functions';\nimport { components, packages } from 'virtual:uip-visual-artifacts';\nimport { createVisualPage } from '@ui-platform/visual-artifacts/runtime';\nimport type { ArtifactMetadata } from '@ui-platform/visual-artifacts';\nexport const route = metadata.route;\nexport const title = metadata.displayName;\nimport { createApplicationDataServices } from '@uib/platform-core/application-data';\nexport const { render } = createVisualPage({ source, css, metadata: metadata as ArtifactMetadata, functions }, { components, packages, services: createApplicationDataServices() });\n`;
 }
 export function toRuntime(bundle: ArtifactBundle): RuntimeArtifact | undefined { return bundle.metadata ? { metadata: bundle.metadata, source: bundle.files.source, css: bundle.files.css } : undefined; }
-export async function visualWorkspace(appKey: string, packages: PackageComponent[], options: RoleBundleReadOptions = {}) {
+export async function visualWorkspace(appKey: string, packages: PackageComponent[], options: RoleBundleReadOptions = {}, recordPageRead?: (started: number) => void) {
   options = { ...options };
   const pageService = new VisualArtifactService(path.join(appPath(appKey), 'src', 'pages'), 'page');
   const componentService = new VisualArtifactService(platformComponentsRoot, 'component');
-  const reads = [pageService.list(options), componentService.list(options), new VisualArtifactService(path.join(appPath(appKey), 'shells'), 'shell').list(options)];
+  const started = performance.now();
+  const pageRead = pageService.list(options);
+  if (recordPageRead) void pageRead.then(() => recordPageRead(started), () => {});
+  const reads = [pageRead, componentService.list(options), new VisualArtifactService(path.join(appPath(appKey), 'shells'), 'shell').list(options)];
   const [pages, components, shells] = await Promise.all(reads).catch(async error => {
     if (options.recovery === 'refuse') await Promise.allSettled(reads);
     throw error;

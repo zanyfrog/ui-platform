@@ -1,3 +1,4 @@
+import { enhancePageManager, decoratePageRow, enhancePageEditor } from '../ux11/page-manager.js';
 import { workspaceIdentityKey, type WorkspaceArtifact, type WorkspaceTarget } from '../../shared/builder-workspace.js';
 import { FixturePreviewPanel } from '../fixture-preview/panel.js';
 import { selectFixturePreview } from './fixture-preview-binding.js';
@@ -24,6 +25,7 @@ export function createBuilderShellView(actions: ShellViewActions, savedPreview =
   element.innerHTML = `<header><button data-collapse aria-expanded="true">Application navigation</button><strong data-title></strong><button data-refresh>Refresh artifacts</button><button data-create-dataset>Create Dataset</button><button data-create-form>Create Form</button><button data-return-link hidden>Return and link Dataset to Form</button><button data-cancel-link hidden>Cancel Dataset link</button></header>
     <p data-status role="status"></p><p class="note">Navigation opens artifacts or component definitions. To add a component instance, open a Page and use its insertion controls.</p><div class="workspace-layout"><nav aria-label="Application artifacts"></nav><section class="workspace-main"><div role="tablist" aria-label="Open artifacts"></div><div data-stage></div></section></div>`;
   const find = <T extends HTMLElement>(selector: string) => element.querySelector<T>(selector)!;
+  const workspaceStatus = find('[data-status]');
   const preview = new FixturePreviewPanel(); element.append(preview.element);
   const savedSection=document.createElement('section');savedSection.setAttribute('aria-label','Saved Preview readiness');
   const savedHeading=document.createElement('h3');savedHeading.textContent='Restricted Saved Preview readiness · unavailable';
@@ -34,8 +36,9 @@ export function createBuilderShellView(actions: ShellViewActions, savedPreview =
     savedStatus.textContent=`Restricted Saved Preview is unavailable. For saved Page content, use Saved Design Preview in the Page editor. Fixture demonstration is a separate testing facility. ${value.outcome?savedPreviewUnavailableText[value.outcome.code]:value.reason}${value.selection?.dirty?' Unsaved changes are excluded; editor autosave remains unchanged.':''}`;
     savedSection.dataset.state=value.state;savedSection.dataset.code=value.outcome?.code??'';
   });
-  let mounted = false, disposed = false;
+  let mounted = false, disposed = false, prototype = false;
   let state: ShellViewState = { active: false, applicationKey: '', tabs: [] };
+  let requestedTab: string | undefined;
   let navigation = new Map<string, WorkspaceArtifact>();
   let ownerReader: SavedCardTargetReader | undefined, ownerKey: string | undefined, ownerEpoch = 0;
   let ownerGeneration: { selection:number; source:number } | undefined;
@@ -103,27 +106,46 @@ export function createBuilderShellView(actions: ShellViewActions, savedPreview =
       const nav = find('nav'); nav.hidden = !nav.hidden;
       button.setAttribute('aria-expanded', String(!nav.hidden)); element.classList.toggle('navigation-collapsed', nav.hidden);
     } else if (button.dataset.viewAction === 'artifact') {
-      const artifact = navigation.get(key); if (artifact) actions.navigate({ identity: artifact.identity });
+      const artifact = navigation.get(key);
+      if (artifact) {
+        if (prototype) {
+          find('nav')?.querySelector('[data-loading]')?.removeAttribute('data-loading');
+          button.setAttribute('data-loading', '');
+        }
+        actions.navigate({ identity: artifact.identity });
+      }
     } else if (button.dataset.viewAction === 'tab') {
-      const tab = state.tabs.find(tab => tab.key === key); if (tab) actions.navigate({ identity: tab.artifact.identity }, tab.artifact.identity.owner.kind === 'application' ? tab.artifact.applicationKey : state.applicationKey);
+      const tab = state.tabs.find(tab => tab.key === key); if (tab) { requestedTab=key; button.setAttribute('data-loading',''); }
+      if (tab) actions.navigate({ identity: tab.artifact.identity }, tab.artifact.identity.owner.kind === 'application' ? tab.artifact.applicationKey : state.applicationKey);
     } else if (button.dataset.viewAction === 'close' && state.tabs.some(tab => tab.key === key)) actions.close(key);
   }
   find('[data-collapse]').dataset.viewAction = 'collapse';
   function render(next: ShellViewState) {
     if (disposed) return;
-    state = next; const tabs = find('[role=tablist]'); tabs.replaceChildren();
+    state = next;
+    if (prototype) for (const button of find('nav').querySelectorAll<HTMLElement>('[data-artifact-key]')) {
+      if (button.dataset.artifactKey === next.focused) button.setAttribute('aria-current', 'true');
+      else button.removeAttribute('aria-current');
+      if (button.dataset.artifactKey === next.focused) button.removeAttribute('data-loading');
+    }
+    const tabs = find('[role=tablist]'); tabs.replaceChildren();
     for (const tab of next.tabs) {
       const row = document.createElement('span'), button = document.createElement('button'), close = document.createElement('button');
       button.setAttribute('role', 'tab'); button.setAttribute('aria-selected', String(next.focused === tab.key));
       button.textContent = shellTabLabel(tab);
       button.dataset.viewAction = 'tab'; button.dataset.viewKey = tab.key;
+      if (requestedTab === tab.key && !next.focused) button.setAttribute('data-loading','');
       close.textContent = '×'; close.setAttribute('aria-label', `Close ${tab.suspended ? 'suspended artifact' : tab.artifact.name}`);
       close.dataset.viewAction = 'close'; close.dataset.viewKey = tab.key;
       row.append(button, close); tabs.append(row);
     }
     const stage = find('[data-stage]'), focused = next.tabs.find(tab => tab.key === next.focused);
     if (mounted && next.active && focused && !focused.suspended) {
-      if (stage.firstElementChild !== focused.element) stage.replaceChildren(focused.element);
+      if (prototype && focused.artifact.kind === 'page') enhancePageEditor(focused.element);
+      if (stage.firstElementChild !== focused.element) {
+        stage.replaceChildren(focused.element);
+        focused.element.dispatchEvent(new Event('uib-workspace-editor-attached'));
+      }
     } else stage.replaceChildren();
     selectFixturePreview(preview, mounted && next.active && focused && !focused.suspended && next.session?.principal ? {
       subjectId: next.session.principal.subjectId, sessionId: next.session.revision, artifact: focused.artifact, dirty: focused.state.dirty,
@@ -132,20 +154,36 @@ export function createBuilderShellView(actions: ShellViewActions, savedPreview =
   }
   return {
     element, preview, savedPreview,
-    status(message: string) { if (!disposed) find('[data-status]').textContent = message; },
+    status(message: string) {
+      if (disposed) return;
+      workspaceStatus.textContent = message;
+      if (message !== 'Checking artifact access.') {
+        requestedTab=undefined;
+        element.querySelectorAll('[data-loading]').forEach(item=>item.removeAttribute('data-loading'));
+      }
+    },
     title(message: string) { if (!disposed) find('[data-title]').textContent = message; },
-    artifacts(entries: readonly WorkspaceArtifact[]) {
+    artifacts(entries: readonly WorkspaceArtifact[], loadMore?: () => void) {
       if (disposed) return;
       navigation = new Map(entries.map(artifact => [workspaceIdentityKey(artifact.identity), artifact]));
       const nav = find('nav'); nav.replaceChildren();
+      if (loadMore) {
+        const more=document.createElement('button');
+        more.type='button';
+        more.textContent='Load other artifacts';
+        more.title='Load Shells, Components, repair and other workspace artifacts';
+        more.onclick=loadMore;
+        nav.append(more);
+      }
       for (const group of groups) {
         const matching = entries.filter(item => item.group === group); if (!matching.length) continue;
-        const details = document.createElement('details'); details.open = true;
+        const details = document.createElement('details'); details.open = !prototype || group === 'Pages';
+        details.dataset.group = group;
         const heading = document.createElement('summary'); heading.textContent = group; details.append(heading);
         for (const artifact of matching) {
           const button = document.createElement('button'); button.textContent = `${artifact.name}${artifact.identity.repairLocator ? ' (repair-only locator)' : ''}${!artifact.editable ? ' (read-only)' : ''}`;
           button.dataset.artifactKey = workspaceIdentityKey(artifact.identity); button.dataset.viewAction = 'artifact'; button.dataset.viewKey = button.dataset.artifactKey;
-          details.append(button);
+          details.append(prototype && group === 'Pages' ? decoratePageRow(button) : button);
         }
         nav.append(details);
       }
@@ -155,6 +193,8 @@ export function createBuilderShellView(actions: ShellViewActions, savedPreview =
       if (disposed) throw new Error('SHELL_VIEW_DISPOSED');
       if (!mounted) { mounted = true; element.addEventListener('click', click); }
       savedPreview.resume();
+      prototype = !!target.closest('.ux11');
+      if (prototype) enhancePageManager(element);
       find('[data-title]').textContent = title; target.replaceChildren(element);
     },
     park() {

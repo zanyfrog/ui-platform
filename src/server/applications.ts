@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { cp, mkdir, readdir, readFile, rename, rm, stat, writeFile, lstat } from 'node:fs/promises';
 import path from 'node:path';
-import type { DiscoveredApp } from '../shared/types.js';
+import type { ApplicationSummary, DiscoveredApp } from '../shared/types.js';
 import { APP_MANIFEST_FILE, ensureAppManifest, writeInitialAppManifest } from './app-manifests.js';
 import { appsDir, platformRoot, uiBasePackagesDir } from './paths.js';
 import { readJson, atomicWriteJson } from './json-files.js';
@@ -66,7 +66,7 @@ export async function readApplicationOwnerId(key: string): Promise<string> {
   return owner;
 }
 
-export async function getApp(keyInput: string): Promise<DiscoveredApp> {
+async function inspectApplication(keyInput: string) {
   const key = safeKey(keyInput);
   const appDir = path.join(appsDir, key);
   const issues: string[] = [];
@@ -74,7 +74,6 @@ export async function getApp(keyInput: string): Promise<DiscoveredApp> {
   let manifest: any = {};
   let settings: any = {};
   let settingsRevision: string | undefined;
-  let appServices: DiscoveredApp['appServices'] = null;
   try { manifest = await ensureAppManifest(key); } catch {
     issues.push('Invalid app.manifest.json');
     try { manifest = await readJson(path.join(appDir, 'ui.app.json')); } catch { issues.push('Invalid ui.app.json'); }
@@ -83,34 +82,53 @@ export async function getApp(keyInput: string): Promise<DiscoveredApp> {
   for (const required of REQUIRED) if (!(await exists(path.join(appDir, required)))) issues.push(`Missing ${required}`);
 
   try { const text = await readFile(path.join(appDir, 'app.settings.json'), 'utf8'); settings = JSON.parse(text); settingsRevision = crypto.createHash('sha256').update(text).digest('hex'); } catch { issues.push('Invalid app.settings.json'); }
-  try { appServices = await readJson(path.join(appDir, 'app-services.json')); } catch { appServices = null; }
 
   return {
     key,
     name: settings?.application?.name ?? key,
     appId: manifest?.appId ?? '',
-    status: settings?.application?.status === 'disabled' ? 'disabled' : 'active',
+    status: (settings?.application?.status === 'disabled' ? 'disabled' : 'active') as DiscoveredApp['status'],
     template: manifest?.template ?? 'unknown',
     templateVersion: manifest?.templateVersion ?? 'unknown',
     valid: issues.length === 0,
     issues,
-    pages: await pagesFor(appDir),
     settings,
     settingsRevision,
-    appServices,
   };
 }
 
+export async function getApp(key: string): Promise<DiscoveredApp> {
+  const data = await inspectApplication(key);
+  const directory = appPath(data.key);
+  const appServices = await readJson(path.join(directory, 'app-services.json')).catch(() => null) as DiscoveredApp['appServices'];
+  return { ...data, appServices, pages: await pagesFor(directory) };
+}
+
+export async function getApplicationSummary(key: string): Promise<ApplicationSummary> {
+  const { name, appId, status, template, templateVersion, valid, issues } = await inspectApplication(key);
+  return { key, name, appId, status, template, templateVersion, valid, issueCount: issues.length };
+}
+
 export async function discoverApps(): Promise<DiscoveredApp[]> {
+  const applications: DiscoveredApp[] = [];
+  for (const key of await applicationKeys()) applications.push(await getApp(key));
+  return applications.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export async function discoverApplicationSummaries(): Promise<ApplicationSummary[]> {
+  return (await Promise.all((await applicationKeys()).map(getApplicationSummary))).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+async function applicationKeys(): Promise<string[]> {
   await mkdir(appsDir, { recursive: true });
   const entries = await readdir(appsDir, { withFileTypes: true });
-  const result: DiscoveredApp[] = [];
+  const result: string[] = [];
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
     if (!keyPattern.test(entry.name) || reservedAppKeys.has(entry.name)) continue;
-    result.push(await getApp(entry.name));
+    result.push(entry.name);
   }
-  return result.sort((a, b) => a.name.localeCompare(b.name));
+  return result;
 }
 
 async function replaceTokens(root: string, tokens: Record<string, string>): Promise<void> {
@@ -126,23 +144,24 @@ async function replaceTokens(root: string, tokens: Record<string, string>): Prom
   await walk(root);
 }
 
-function npmInstall(cwd: string): Promise<void> {
+function npmInstall(cwd: string, locked: boolean, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawnNpm(['install'], { cwd, stdio: 'inherit' });
+    const child = spawnNpm([locked ? 'ci' : 'install'], { cwd, stdio: 'inherit', signal });
     child.once('error', reject);
-    child.once('exit', (code) => code === 0 ? resolve() : reject(new Error(`npm install failed with exit code ${code}`)));
+    child.once('exit', (code) => code === 0 ? resolve() : reject(new Error(`npm ${locked ? 'ci' : 'install'} failed with exit code ${code}`)));
   });
 }
 
-function npmRun(cwd: string, script: string): Promise<void> {
+function npmRun(cwd: string, script: string, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawnNpm(['run', script], { cwd, stdio: 'inherit' });
+    const child = spawnNpm(['run', script], { cwd, stdio: 'inherit', signal });
     child.once('error', reject);
     child.once('exit', (code) => code === 0 ? resolve() : reject(new Error(`npm run ${script} failed with exit code ${code}`)));
   });
 }
 
-export async function createApp(input: { name: string; key: string; templateId?: string }): Promise<DiscoveredApp> {
+export async function createApp(input: { name: string; key: string; templateId?: string },
+  reservation?: { applicationId: string; admit: () => Promise<void>; signal?: AbortSignal }): Promise<DiscoveredApp> {
   const name = String(input.name ?? '').trim();
   const key = safeKey(String(input.key ?? '').trim());
   if (!name) throw new Error('Application Name is required.');
@@ -150,8 +169,11 @@ export async function createApp(input: { name: string; key: string; templateId?:
   if (await exists(finalDir)) throw new Error(`Application folder already exists: ${key}`);
 
   const { definition, folder } = await getTemplate(input.templateId ?? 'standard');
+  const standardLock = reservation && definition.id === 'standard'
+    ? path.join(folder, 'local-v1-package-lock.json')
+    : undefined;
   const tempDir = path.join(appsDir, `.creating-${key}-${crypto.randomUUID()}`);
-  const appId = crypto.randomUUID();
+  const appId = reservation?.applicationId ?? crypto.randomUUID();
   const createdAt = new Date().toISOString();
   const creationTokens = { APP_NAME: name, APP_KEY: key, APP_ID: appId, CREATED_AT: createdAt,
     PLATFORM_PACKAGES: path.relative(finalDir, path.join(platformRoot, 'packages')).replaceAll('\\', '/'),
@@ -170,9 +192,25 @@ export async function createApp(input: { name: string; key: string; templateId?:
     }
 
     // Automatic dependency installation is part of creation. It happens before commit/rename.
-    await npmInstall(tempDir);
-    await npmRun(tempDir, 'build:services');
+    if (standardLock) {
+      const destination = path.join(tempDir, 'package-lock.json');
+      const lock = substituteTemplate(await readFile(standardLock), destination, creationTokens);
+      await writeFile(destination, lock, { flag: 'wx' });
+    }
+    await npmInstall(tempDir, !!standardLock, reservation?.signal);
+    await npmRun(tempDir, 'build:services', reservation?.signal);
     await rebaseApplicationLinks(path.join(tempDir, 'node_modules'), tempDir, finalDir);
+    if (reservation) {
+      reservation.signal?.throwIfAborted();
+      await reservation.admit();
+      reservation.signal?.throwIfAborted();
+      try {
+        await lstat(finalDir);
+        throw new Error('LOCAL_V1_SITE_PATH_IN_USE');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
     await rename(tempDir, finalDir);
   } catch (error) {
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);

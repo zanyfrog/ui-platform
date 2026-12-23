@@ -1,7 +1,9 @@
+import { observeWorkspaceReturn } from './workspace-return.js';
+import { traceBuilder, tracePaint } from './performance-trace.js';
 import { workspaceIdentityKey, type WorkspaceArtifact, type WorkspaceTarget } from '../../shared/builder-workspace.js';
 import { BuilderWorkspaceCoordinator } from './coordinator.js';
 import { mountWorkspaceEditor } from './adapters.js';
-import { authorizeWorkspace, workspaceRequest } from './requests.js';
+import { authorizePage, authorizeWorkspace, workspaceRequest } from './requests.js';
 import { editorSessionSnapshot, subscribeEditorSession, retainDevelopmentWorkspaceSession, createEditorSessionBinding } from '../artifact-editor/session.js';
 import '../artifact-editor/editor.css';
 import './workspace.css';
@@ -63,6 +65,8 @@ document.addEventListener('ui-platform-workspace-change', () => { scheduleProble
 const setupWebsite = document.createElement('button'); setupWebsite.textContent = 'Set up shared website'; find('header').append(setupWebsite);
 setupWebsite.onclick = () => run(async () => {
   const key = applicationKey, binding = createEditorSessionBinding();
+  if (!fullDirectory) await discover();
+  if (parked || applicationKey!==key) return;
   const owner = discovery[0]?.applicationId; if (!owner) throw new Error('Refresh and authorize the Application before continuing.');
   const shellId = await chooseNamedValue('Shared website Shell', discovery.filter(item => item.kind === 'shell' && item.identity.format === 'visual' && item.identity.id).map(item => ({ value: item.identity.id!, label: item.name })));
   if (!shellId || parked || key !== applicationKey) return;
@@ -113,6 +117,8 @@ for (const [kind, label] of [['page', 'Create Page'], ['shell', 'Create Shell'],
   const create = document.createElement('button'); create.textContent = label; create.dataset.createVisual = kind;
   create.onclick = () => run(async () => {
     const key = applicationKey, binding = createEditorSessionBinding();
+    if (kind==='page' && !fullDirectory) await discover();
+    if (parked || applicationKey!==key) return;
     const input = await chooseVisualCreation(kind, discovery.filter(item => item.kind === 'shell' && item.identity.id).map(item => ({ id: item.identity.id!, name: item.name })));
     if (!input || parked || key !== applicationKey) return;
     const response = await fetch(`/api/apps/${encodeURIComponent(key)}/visual-${kind === 'page' ? 'pages' : kind === 'shell' ? 'shells' : 'components'}`, { method: 'POST', headers: { ...await binding.headers(), 'content-type': 'application/json' }, body: JSON.stringify(input) });
@@ -123,14 +129,29 @@ for (const [kind, label] of [['page', 'Create Page'], ['shell', 'Create Shell'],
   });
   find('header').append(create);
 }
-let applicationKey = '', discovery: WorkspaceArtifact[] = [], navigationSequence = 0, parked = true;
+let applicationKey = '', discovery: WorkspaceArtifact[] = [], navigationSequence = 0, parked = true, fullDirectory = false;
+const baselineDirectory = () => new URLSearchParams(location.search).has('r2Baseline');
 let revision = editorSessionSnapshot()?.revision, checking = false;
 const status = (message: string) => view.status(message);
 const run = (action: () => Promise<unknown>) => { void action().catch(error => status(String(error.message ?? error))); };
-const coordinator = new BuilderWorkspaceCoordinator(authorizeWorkspace, artifact => mountWorkspaceEditor(artifact, renderTabs, componentId => {
-  const related = discovery.find(item => item.componentId === componentId || item.locator === componentId);
-  if (related) run(() => navigate({ identity: related.identity })); else status('Definition is unavailable in this authorized Application context.');
-}, () => run(() => coordinator.close(workspaceIdentityKey(artifact.identity))), createDatasetFromForm), () => editorSessionSnapshot()?.principal?.subjectId);
+const authorizeSelection = (key: string, target: WorkspaceTarget, retained?: import('../../shared/builder-workspace.js').AuthorizedWorkspaceArtifact, signal?: AbortSignal) => {
+  const known = retained ?? discovery.find(item=>workspaceIdentityKey(item.identity)===workspaceIdentityKey(target.identity));
+  return !baselineDirectory() && known?.kind==='page' && target.identity.format==='visual' && target.identity.id
+    ? authorizePage(key,target,retained?.pageRevision,signal) : authorizeWorkspace(key,target);
+};
+const coordinator = new BuilderWorkspaceCoordinator(authorizeSelection, artifact => mountWorkspaceEditor(artifact, renderTabs, (id,kind='component') => run(async () => {
+  const key=applicationKey;
+  if (!fullDirectory) await discover();
+  if (parked || applicationKey!==key) return;
+  const related = discovery.find(item => kind === 'shell' ? item.kind === 'shell' && item.identity.id === id : item.componentId === id || item.locator === id);
+  if (related) await navigate({ identity: related.identity }); else status('Definition is unavailable in this authorized Application context.');
+}), () => run(() => coordinator.close(workspaceIdentityKey(artifact.identity))), createDatasetFromForm, () => {
+  if (coordinator.focused!==workspaceIdentityKey(artifact.identity)) return;
+  coordinator.suspend();
+  discovery=[]; fullDirectory=false; view.artifacts([]);
+  savedPreview.suspend('Artifact access or owner changed.');
+  status('Artifact access changed. Source hidden; reauthorize under the original identity to recover.');
+}), () => editorSessionSnapshot()?.principal?.subjectId);
 let pendingLink: { origin: WorkspaceLinkOrigin; context: EditorRuntimeContext; generation: number; componentId: string; dataset: WorkspaceArtifact } | undefined;
 function showLink() { find('[data-return-link]').hidden = find('[data-cancel-link]').hidden = !pendingLink; }
 async function createDataset(key: string, name: string) {
@@ -184,23 +205,36 @@ function renderTabs() {
   });
 }
 coordinator.subscribe(renderTabs);
-async function discover() {
+async function discover(full = true) {
   const sequence = ++navigationSequence, key = applicationKey;
-  const next = await workspaceRequest<WorkspaceArtifact[]>(key);
+  const next = await workspaceRequest<WorkspaceArtifact[]>(key,full?'':'/pages',undefined,full);
   if (sequence !== navigationSequence || key !== applicationKey || parked) return;
-  discovery = next; view.artifacts(next);
+  discovery = next; fullDirectory=full; view.artifacts(next,full ? undefined : () => run(discover));
   status('Select an artifact. Tabs retain their editor context during this session.');
 }
+let selectionSequence = 0;
 export async function navigate(target: WorkspaceTarget, key = applicationKey) {
   if (parked) throw new Error('Open the Application workspace before navigating.');
-  status('Checking artifact access…');
-  const opened = await coordinator.open(key, target);
+  const sequence = ++selectionSequence;
+  traceBuilder('selection',{selection:sequence,visibility:document.visibilityState});
+  status('Checking artifact access.');
+  tracePaint('selection-feedback-painted',sequence);
+  const opened = await coordinator.open(key, target).catch(error=>{
+    traceBuilder('selection-error',{selection:sequence}); throw error;
+  });
+  if (sequence !== selectionSequence || !opened) {
+    traceBuilder('selection-cancelled',{selection:sequence});
+    return false;
+  }
   if (opened) {
     if (applicationKey !== key) { applicationKey = key; view.title(key); run(discover); }
+    traceBuilder('correct-editor',{selection:sequence});
+    tracePaint('usable-editor-painted',sequence);
     status('Artifact authorized. Existing editor save behavior applies.');
   }
   return opened;
 }
+export async function loadWorkspaceNavigation() { if (!parked && !fullDirectory) await discover(); }
 find('[data-refresh]').onclick = () => run(discover);
 find('[data-create-dataset]').onclick = () => run(async () => {
   const name = prompt('Dataset name'); if (!name?.trim()) return;
@@ -229,18 +263,26 @@ function refreshFocusedAuthority() {
   const tab = coordinator.tabs.get(coordinator.focused)!; checking = true;
   const observedKey = tab.key, observedApplication = tab.artifact.applicationKey;
   const current = () => !parked && coordinator.focused === observedKey && tab.artifact.applicationKey === observedApplication;
-  void authorizeWorkspace(tab.artifact.applicationKey, { identity: tab.artifact.identity }).then(next => {
+  const target = { identity: tab.artifact.identity };
+  if (tab.artifact.pageRevision) {
+    void coordinator.open(tab.artifact.applicationKey,target).catch(() => {
+      savedPreview.suspend('Artifact access or owner changed.');
+      status('Artifact access changed. Source hidden; reauthorize under the original identity to recover.');
+    }).finally(() => { checking=false; });
+    return;
+  }
+  void authorizeWorkspace(tab.artifact.applicationKey, target).then(next => {
     if (!current()) return;
     if (next.editable !== tab.artifact.editable) throw new Error('Artifact authority changed.');
   }).catch(() => { if (!current()) return; savedPreview.suspend('Artifact access or owner changed.'); clearProblems(); coordinator.suspend(); discovery = []; view.artifacts([]); status('Artifact access changed. Source hidden; reauthorize under the original identity to recover.'); }).finally(() => { checking = false; });
 }
-window.addEventListener('focus', refreshFocusedAuthority);
-document.addEventListener('visibilitychange', refreshFocusedAuthority);
+observeWorkspaceReturn(window, document, refreshFocusedAuthority);
 export function parkWorkspace() { view.park(); parked = true; navigationSequence++; latestProblems.invalidate(); clearTimeout(refreshTimer); coordinator.park(); }
 export async function mountApplicationWorkspace(target: HTMLElement, app: { key: string; name: string }) {
   retainDevelopmentWorkspaceSession();
   if (applicationKey !== app.key) clearProblems();
-  coordinator.park(); applicationKey = app.key; parked = false;
+  coordinator.park(); applicationKey = app.key; parked = false; discovery=[]; fullDirectory=false;
+  view.artifacts([]);
   view.mount(target, app.name); renderTabs();
-  try { await discover(); } catch (error) { coordinator.suspend(); status(String(error)); }
+  try { await discover(baselineDirectory()); tracePaint('application-workspace-painted'); } catch (error) { coordinator.suspend(); status(String(error)); }
 }

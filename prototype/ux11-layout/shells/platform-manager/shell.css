@@ -1,0 +1,10 @@
+:host { display: block; }
+.platform-frame { max-width: 100%; display:grid; grid-template-columns:minmax(0,1fr) auto; }
+.platform-frame > header { align-self:start; }
+.platform-frame > aside { align-self:start; }
+.platform-frame > aside { border-bottom:1px solid #cbd5e1; }
+.platform-frame > main { grid-column:1 / -1; }
+@media (max-width:50rem) {
+  .platform-frame { grid-template-columns:minmax(0,1fr); }
+}
+.platform-workspace { min-width: 0; }

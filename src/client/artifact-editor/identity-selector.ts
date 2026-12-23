@@ -4,12 +4,13 @@ import { pilot } from '../../shared/pilot-administration.js';
 import { mountRoleAdministration } from './role-administration.js';
 
 /** Dev-only chrome. Uses no independent artifact state, timer or save mechanism. */
-export async function mountDevelopmentIdentity(container: HTMLElement) {
+export async function mountDevelopmentIdentity(container: HTMLElement, beforeChange = () => true, roleAdministrationTarget = container) {
   const v1 = await fetch('/api/development-identity/session').then(async response => response.ok ? await response.json() as {
     csrfToken: string; user: { userId: string; email: string; displayName: string } | null;
     identities: Array<{ email: string; displayName: string }>;
   } : null).catch(() => null);
   if (v1) {
+    container.dataset.developmentMode = 'v1';
     const label = document.createElement('label');
     label.textContent = 'Development identity ';
     const select = document.createElement('select');
@@ -54,7 +55,7 @@ export async function mountDevelopmentIdentity(container: HTMLElement) {
       return result;
     };
     const invalidateAdministration = mountPilotAdministration(container, administrativeRequest);
-    const invalidateRoles = mountRoleAdministration(container, async (url, body) => {
+    const invalidateRoles = mountRoleAdministration(roleAdministrationTarget, async (url, body) => {
       if (select.disabled) throw new Error('Identity change in progress');
       const generation = identityGeneration;
       const response = await fetch(url, { cache: 'no-store', credentials: 'same-origin', ...(body === undefined ? {} : {
@@ -84,6 +85,8 @@ export async function mountDevelopmentIdentity(container: HTMLElement) {
       finally { verify.disabled = false; }
     });
     select.addEventListener('change', async () => {
+      if (!beforeChange()) { select.value = v1.user?.email ?? ''; return; }
+      pairingStatus.textContent = '';
       identityGeneration++; invalidateAdministration(); invalidateRoles();
       verificationGeneration++; verification.textContent = '';
       select.disabled = true;
@@ -109,6 +112,7 @@ export async function mountDevelopmentIdentity(container: HTMLElement) {
     return () => label.remove();
   }
   try { await refreshEditorSession(); } catch { return () => {}; }
+  if (!editorSessionSnapshot()?.fixtures.length) return () => {};
   const label = document.createElement('label');
   label.textContent = 'Development identity ';
   const select = document.createElement('select');

@@ -12,7 +12,8 @@ type AppliedBinding=Omit<Awaited<ReturnType<typeof inspectDevelopmentDataset>>,'
 export const appliedIdentity = (binding: AppliedBinding) => digest(JSON.stringify({ resource: binding.resource, environmentId: binding.environmentId,
   schemaVersion: binding.schemaVersion, schemaDigest: binding.schemaDigest, physical: binding.physical, fields: binding.fields }));
 /** Reuse the Data-owned canonical publication/applied/registry verifier. No developer actor is authenticated here. */
-type ServingOwner = NonNullable<Awaited<ReturnType<typeof bootstrapDevelopmentDataset>>['servingOwner']>;
+type BootstrapResult = Awaited<ReturnType<typeof bootstrapDevelopmentDataset>>;
+type ServingOwner = Extract<BootstrapResult, { servingOwner: unknown }>['servingOwner'];
 export async function openAppliedData(config: AppliedConfiguration, artifactExists: (ref: SecurityResourceRef) => Promise<boolean>, servingOwner?: ServingOwner) {
   config = structuredClone(config);
   await inspectDevelopmentDataset(config);

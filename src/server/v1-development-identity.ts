@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { SecurityAuthorizationEvaluator, type AccessRequest, type ResourceAuthority } from '@ui-platform/i-am/evaluator';
+import type { DatasetScopeResourceAuthority } from '@ui-platform/dataset-operations';
 import { validateDatasetFieldReferences } from '@ui-platform/i-am/dataset-security';
 import type { SecurityResourceRef } from '@ui-platform/i-am/definitions';
 import { SecurityDefinitionStore, securityChecksum } from '@ui-platform/i-am/definitions';
@@ -34,7 +35,7 @@ export interface V1DevelopmentIdentityOptions {
   /** Non-secret development deployment label, configured by the launcher. */
   deploymentId?: string;
   applicationRegistry?: DevelopmentApplicationRegistry;
-  datasetScopeResources?: ResourceAuthority;
+  datasetScopeResources?: DatasetScopeResourceAuthority;
 }
 
 /** Development authentication only. Every request re-reads I-AM User and policy state. */
@@ -166,6 +167,12 @@ export class V1DevelopmentIdentity {
     };
   }
   close() { this.cliPairing.close(); this.sessions.clear(); this.store.close(); }
+  /** Reuse the dataset authority's before/after-verified resource revision
+   * during a single group of read decisions. Decisions and sessions are never cached. */
+  async withWorkspaceReadAuthority<T>(action: () => Promise<T>): Promise<T> {
+    const authority = this.options.datasetScopeResources;
+    return authority?.withVerifiedSnapshot ? authority.withVerifiedSnapshot(action) : action();
+  }
   policyDigest(): string { return `sha256:${createHash('sha256').update(JSON.stringify(this.store.snapshot().documents)).digest('hex')}`; }
   setRuntimeReadiness(check: (applicationId: string, req: IncomingMessage) => Promise<{ ready: boolean; diagnostic?: string }>) { this.runtimeReady = check; }
   registeredApplication(key: string): string | undefined { return this.options.applicationRegistry?.byKey(key)?.applicationId; }
@@ -326,6 +333,14 @@ export class V1DevelopmentIdentity {
   }
   sessionExpiresAt(req: IncomingMessage) { return this.session(req)?.expires; }
 
+  /** Bind normal Preview to this exact browser session and its current revision. */
+  bindPreviewSession(req: IncomingMessage) {
+    const original = this.session(req), revision = original?.revision, userId = this.currentUser(req);
+    if (!original || !userId || this.cliRequests.has(req)) throw new Error('V1_PREVIEW_SESSION_REQUIRED');
+    return (current: IncomingMessage) => this.session(current) === original &&
+      original.revision === revision && this.currentUser(current) === userId;
+  }
+
   captureAdmission(req: IncomingMessage, permissionId: string, resource: SecurityResourceRef): () => Promise<void> {
     const session = this.session(req), userId = this.currentUser(req), revision = session?.revision, scope = structuredClone(resource);
     const assert = () => { this.boundary(req); if (!session || !userId || this.session(req) !== session || session.revision !== revision || this.currentUser(req) !== userId) throw new Error('V1_ORIGINAL_AUTHORITY_REVOKED'); };
@@ -394,6 +409,7 @@ export class V1DevelopmentIdentity {
         const resource: SecurityResourceRef = { authorityId: V1_AUTHORITY_ID, applicationId: null, kind: 'system', id: 'platform' };
         const capabilities = {
           'ui.platform.security.admin': await this.authorize(req, 'ui.platform.security.admin', resource, false),
+          'ui.platform.automation.admin': await this.authorize(req, 'ui.platform.automation.admin', resource, false),
           'ui.platform.application.create': await this.authorize(req, 'ui.platform.application.create', resource, false),
         };
         // Do not report an identity whose session changed while evaluation awaited.
