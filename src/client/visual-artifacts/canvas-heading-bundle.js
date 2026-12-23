@@ -1811,4 +1811,26 @@ uib-label{display:inline-flex;max-width:100%;font-family:var(--uib-font-family-s
     }
   };
   defineFormControl("uib-forms-textbox", UibFormsTextbox);
+
+  // node_modules/@ui-base/forms/src/controls/uib-forms-textarea.js
+  var UibFormsTextarea = class extends UibFormControlBase {
+    static inputType = "text";
+    static controlKind = "textarea";
+    static defaultLabel = "Text area";
+  };
+  defineFormControl("uib-forms-textarea", UibFormsTextarea);
+
+  // node_modules/@ui-base/forms/src/controls/uib-forms-email.js
+  var UibFormsEmail = class extends UibFormControlBase {
+    static inputType = "email";
+    static defaultLabel = "Email";
+  };
+  defineFormControl("uib-forms-email", UibFormsEmail);
+
+  // node_modules/@ui-base/forms/src/controls/uib-forms-phone.js
+  var UibFormsPhone = class extends UibFormControlBase {
+    static inputType = "tel";
+    static defaultLabel = "Phone";
+  };
+  defineFormControl("uib-forms-phone", UibFormsPhone);
 })();

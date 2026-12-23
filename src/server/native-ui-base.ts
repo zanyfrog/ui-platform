@@ -15,7 +15,7 @@ const admitted = [
   { tag: 'uib-heading', id: '@ui-base/ui:uib-heading', module: './src/content/uib-heading.js' },
 ] as const;
 export const nativeFormsName = '@ui-base/forms';
-const forms = ['form', 'textbox', 'number', 'checkbox', 'display-field', 'select'].map(name => ({
+const forms = ['form', 'textbox', 'textarea', 'email', 'phone', 'number', 'checkbox', 'display-field', 'select'].map(name => ({
   tag: 'uib-forms-' + name, id: nativeFormsName + ':uib-forms-' + name,
   module: name === 'form' ? './src/uib-forms-form.js' : './src/' + (name === 'display-field' ? 'display/' : 'controls/') + 'uib-forms-' + name + '.js',
 }));
