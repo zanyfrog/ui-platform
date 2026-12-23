@@ -1,3 +1,5 @@
+import '@ui-base/forms/rich-text';
+import { sanitizeInlineRichTextHtml } from '@ui-base/forms/rich-text';
 import '@ui-base/forms/textbox';
 import { createCanvasAdmission, canvasPageMatches } from './canvas-admission.js';
 import { placeManagedNode } from './placement.js';
@@ -525,14 +527,14 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     find<HTMLButtonElement>('[data-undo]').disabled = !lifecycle?.canUndo;
     find<HTMLButtonElement>('[data-redo]').disabled = !lifecycle?.canRedo;
   }
-  function changed(group?: string): void {
+  function changed(group?: string, preserveInspector = false): void {
     selection.invalidateProjection();
     invalidateCard('SOURCE_CHANGED');
     if (copy && JSON.stringify(files) !== JSON.stringify(copy.lifecycle.current)) { copy.saveRequest = transport.capture(); copy.lifecycle.edit(files, group); }
     paintState(); if (role !== 'source') find<HTMLTextAreaElement>('[data-source]').value = files[role];
-    try { renderStructure(); } catch { status('Invalid local source retained. Repair source before using structured controls.'); }
+    try { renderStructure(preserveInspector); } catch { status('Invalid local source retained. Repair source before using structured controls.'); }
   }
-  function renderStructure(): void {
+  function renderStructure(preserveInspector = false): void {
     const parsed = readStructure();
     const selector = find<HTMLSelectElement>('[data-nodes]');
     const shell = selectedKind === 'page' ? workspace.shells?.find(shell => shell.metadata?.artifactId === workingMetadata().shellId) : undefined;
@@ -557,7 +559,8 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
         organized?.showDesign(); selectStructureNode(id); if (organized) organized.focusStructure(id); else selector.focus(); return true;
       },
     });
-    renderInspector(parsed);
+    if (preserveInspector) { refreshStructureRows(parsed); canvas?.refreshParagraph(selection.nodeId); }
+    else renderInspector(parsed);
   }
   function renderPageProperties(inspector: HTMLElement) {
       const metadata = workingMetadata();
@@ -882,7 +885,42 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
         find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed();
       })); label.append(input); inspector.append(label);
     }
-    if (!node.attributes['data-uip-component'] && !isWrapper(node) && !node.children.length) {
+    // Only paragraphs consisting of unowned inline markup may be edited as a unit.
+    // Managed descendants and attributes must never be discarded by the sanitizer.
+    const inlineTags = new Set(['a','abbr','b','br','code','em','i','small','span','strong','sub','sup','u']);
+    const descendants = parsed.nodes.filter(item => item.start >= node.openEnd && item.end <= node.closeStart);
+    const inlineEligible = node.tag === 'p' && !node.attributes['data-uip-component'] &&
+      descendants.every(item => !item.id && inlineTags.has(item.tag) &&
+        Object.keys(item.attributes).every(name => item.tag === 'a' && ['href','target','rel'].includes(name)));
+    if (inlineEligible) {
+      const control = document.createElement('uib-forms-rich-text') as HTMLElement & {value: string};
+      control.setAttribute('content-mode', 'inline'); control.setAttribute('label', 'Paragraph text');
+      control.style.setProperty('--uib-forms-rich-text-min-height','6rem');
+      const currentHtml = files.source.slice(node.openEnd,node.closeStart);
+      const sanitized = sanitizeInlineRichTextHtml(currentHtml, document);
+      const normalized = document.createElement('template'); normalized.innerHTML = currentHtml;
+      if (sanitized !== normalized.innerHTML) {
+        const note = document.createElement('p'); note.textContent = 'This paragraph contains formatting or attributes that require Source editing to preserve them.'; inspector.append(note);
+      } else {
+        control.setAttribute('value',currentHtml);
+        const textCopy = copy, textNodeId = selection.nodeId;
+        control.addEventListener('input', (event: Event) => { void safe(() => {
+          if (!(event instanceof CustomEvent) || typeof event.detail?.newValue !== 'string') return;
+          if (copy !== textCopy || selection.nodeId !== textNodeId) throw new Error('Reselect the Paragraph before editing.');
+          const sourceNodes = parseSource(files.source).nodes;
+          const matches = sourceNodes.filter(item => item.id === textNodeId);
+          const current = matches.length === 1 ? matches[0] : undefined;
+          if (!current || current.manual || current.tag !== 'p' || current.attributes['data-uip-component']) throw new Error('Paragraph is no longer editable.');
+          const children = sourceNodes.filter(item => item.start >= current.openEnd && item.end <= current.closeStart);
+          if (children.some(item => item.id || !inlineTags.has(item.tag))) throw new Error('Paragraph contains managed or block content.');
+          const html = sanitizeInlineRichTextHtml(event.detail.newValue, document);
+          files.source = files.source.slice(0,current.openEnd) + html + files.source.slice(current.closeStart);
+          find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed('paragraph:' + textNodeId, true);
+        })(); });
+        inspector.append(control);
+      }
+    }
+    if (node.tag !== 'p' && !node.attributes['data-uip-component'] && !isWrapper(node) && !node.children.length) {
       const label = document.createElement('label'); label.textContent = 'Text content'; const input = document.createElement('input'); input.value = files.source.slice(node.openEnd, node.closeStart);
       const textCopy = copy, textNodeId = selection.nodeId;
       input.addEventListener('change', safe(() => {

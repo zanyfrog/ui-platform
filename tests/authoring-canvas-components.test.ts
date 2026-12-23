@@ -3,6 +3,16 @@ import { expect, it } from 'vitest';
 import { projectAuthoringPage } from '../src/client/visual-artifacts/authoring-canvas.js';
 const heading = {id:'@ui-base/ui:uib-heading',tagName:'uib-heading',name:'Heading',presentation:{settings:{size:{type:'select' as const,options:['compact','default','large']},align:{type:'select' as const,options:['start','center','end']}}}};
 const metadata = {kind:'page',artifactId:'page-1',layout:{}};
+it('renders inline paragraph formatting without exposing authored links or event handlers', () => {
+  const source = '<p data-uip-node="intro">Hello <b>bold</b> <i>italic</i> <u>underlined</u> <a href="javascript:alert(1)" onclick="alert(2)">link</a></p>';
+  const result = projectAuthoringPage(document,{key:'inline',source,metadata:JSON.stringify(metadata),artifactId:'page-1',partial:false});
+  const paragraph = new DOMParser().parseFromString(result.html,'text/html').querySelector('p')!;
+  expect(paragraph.querySelector('b')?.textContent).toBe('bold');
+  expect(paragraph.querySelector('i')?.textContent).toBe('italic');
+  expect(paragraph.querySelector('u')?.textContent).toBe('underlined');
+  expect(paragraph.querySelector('a')?.textContent).toBe('link');
+  expect(paragraph.querySelector('a')?.attributes.length).toBe(0);
+});
 it('keeps an empty managed section visible as a placement target', () => {
   const result = projectAuthoringPage(document,{key:'empty',source:'<section data-uip-node="empty"></section>',metadata:JSON.stringify(metadata),artifactId:'page-1',partial:false,components:[]});
   expect(result.html).not.toContain('.region:empty{display:none}');

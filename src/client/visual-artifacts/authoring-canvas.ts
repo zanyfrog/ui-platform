@@ -18,17 +18,21 @@ export interface AuthoringSnapshot {
 
 const staticTags = new Set([
   'section','main','article','aside','header','footer','nav','div','h1','h2','h3','h4','h5','h6',
-  'p','span','strong','em','small','blockquote','pre','code','ol','ul','li','dl','dt','dd','hr','br',
+  'p','span','strong','em','b','i','u','a','abbr','sub','sup','small','blockquote','pre','code','ol','ul','li','dl','dt','dd','hr','br',
 ]);
 const omittedTags = new Set(['script','style','link','meta','base','template','noscript']);
 const lengthProperties = new Set(['width','height','gap','padding','margin']);
 const keywordProperties: Record<string, ReadonlySet<string>> = {
-  display: new Set(['block','flex','grid']),
+  display: new Set(['block','flex','grid','none']),
   flexDirection: new Set(['row','row-reverse','column','column-reverse']),
   alignItems: new Set(['start','center','end','stretch','flex-start','flex-end']),
   justifyContent: new Set(['start','center','end','space-between','space-around','space-evenly']),
 };
 const safeLength = /^(?:0|[0-9]{1,3}(?:\.[0-9]{1,2})?(?:px|rem|%))$/;
+// The Inspector's supported grid presets are admitted explicitly; CSS functions,
+// URLs, declarations and selectors from Page metadata never enter the frame.
+const safeGridColumns = /^(?:[1-9][0-9]?(?:\.[0-9]{1,2})?fr)(?: [1-9][0-9]?(?:\.[0-9]{1,2})?fr){0,11}$/;
+const safeGridColumn = /^(?:auto|span [1-9][0-9]?|[1-9][0-9]? \/ -1)$/;
 const policy = (nonce: string) => `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'`;
 
 function layoutRules(metadata: ArtifactMetadata, node: string, marker: number): string[] {
@@ -42,6 +46,8 @@ function layoutRules(metadata: ArtifactMetadata, node: string, marker: number): 
       const parts = value.split(' ');
       const allowed = lengthProperties.has(name)
         ? parts.length <= (name === 'margin' || name === 'padding' ? 4 : 1) && parts.every(part => safeLength.test(part) || (part === 'auto' && ['width','height','margin'].includes(name)))
+        : name === 'gridTemplateColumns' ? safeGridColumns.test(value)
+        : name === 'gridColumn' ? safeGridColumn.test(value)
         : Object.hasOwn(keywordProperties, name) && keywordProperties[name].has(value);
       return allowed ? [name.replace(/[A-Z]/g, char => '-' + char.toLowerCase()) + ':' + value] : [];
     });
@@ -178,6 +184,22 @@ export function projectAuthoringPage(document: Document, snapshot: AuthoringSnap
       const r = el.getBoundingClientRect(); return {id:el.getAttribute('data-canvas-node'), x:r.x, y:r.y, w:r.width, h:r.height};
     }); parent.postMessage({type:'uip-canvas-geometry',token,nodes,height:document.documentElement.scrollHeight}, '*'); };
     const update = () => { if (!scheduled) { scheduled = true; requestAnimationFrame(send); } };
+    addEventListener('message', event => {
+      const data = event.data;
+      if (event.source !== parent || !data || data.token !== token) return;
+      if (data.type === 'uip-canvas-styles') {
+        if (typeof data.css !== 'string' || data.css.length > 262144 || /@import|url\\s*\\(|expression\\s*\\(/i.test(data.css)) return;
+        const style = document.querySelector('head style'); if (!style) return;
+        style.textContent = data.css; update(); return;
+      }
+      if (data.type !== 'uip-canvas-paragraph' || typeof data.id !== 'string' || typeof data.html !== 'string' || data.html.length > 131072) return;
+      const node = document.querySelector('[data-canvas-node="' + CSS.escape(data.id) + '"]');
+      if (!node || node.localName !== 'p') return;
+      const template = document.createElement('template'); template.innerHTML = data.html;
+      const allowed = new Set(['A','ABBR','B','BR','CODE','EM','I','SMALL','SPAN','STRONG','SUB','SUP','U']);
+      if ([...template.content.querySelectorAll('*')].some(el => !allowed.has(el.tagName) || el.attributes.length)) return;
+      node.replaceChildren(template.content); update();
+    });
     new ResizeObserver(update).observe(document.body); addEventListener('resize', update); document.fonts?.ready.then(update); update(); })();`;
   const script = (headingBundle + '\n' + bridge).replace(/<\/script/gi, '<\\/script');
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy(nonce)}">
@@ -268,7 +290,7 @@ export function createAuthoringCanvas(document: Document, read: () => AuthoringS
   host.append(toolbar,viewport);
 
   type Box = CanvasBox;
-  let projection: { stamp:object; targets: Map<string,Box>; frame:HTMLIFrameElement; outline:HTMLElement; height:number; cleanup:()=>void } | undefined;
+  let projection: { stamp:object; targets: Map<string,Box>; frame:HTMLIFrameElement; outline:HTMLElement; height:number; cleanup:()=>void; patchParagraph:(snapshot:AuthoringSnapshot,nodeId:string)=>boolean; patchStyles:(snapshot:AuthoringSnapshot)=>boolean } | undefined;
   let ticket = 0, requested: string | undefined;
   function invalidate() {
     ticket++; requested = undefined;
@@ -303,6 +325,7 @@ export function createAuthoringCanvas(document: Document, read: () => AuthoringS
     const snapshot = read();
     if (!snapshot) { invalidate(); return; }
     if (requested === snapshot.key && (!projection || selection.resolve(projection.stamp,'') === '')) { highlight(); return; }
+    if (projection && projection.patchStyles(snapshot)) return;
     const scroll = projection ? [viewport.scrollLeft,viewport.scrollTop] : undefined;
     invalidate();
     host.hidden = false;
@@ -313,7 +336,10 @@ export function createAuthoringCanvas(document: Document, read: () => AuthoringS
       if (currentTicket !== ticket || read()?.key !== snapshot.key) return;
       try {
         const result = projectAuthoringPage(document,snapshot);
-        const stamp = selection.capture();
+        let stamp = selection.capture(), snapshotKey = snapshot.key;
+        let projectedBody = new DOMParser().parseFromString(result.html,'text/html');
+        projectedBody.querySelectorAll('script').forEach(script => script.remove());
+        let renderedBody = projectedBody.body.innerHTML;
         const box = document.createElement('div');
         box.className = 'authoring-canvas-scaled';
         const targets = new Map<string,Box>();
@@ -332,7 +358,7 @@ export function createAuthoringCanvas(document: Document, read: () => AuthoringS
         input.draggable = true;
         input.setAttribute('aria-label','Canvas selection. Use arrow keys to select elements.');
         const activate = (node: string | undefined) => {
-          if (!node || projection?.stamp !== stamp || read()?.key !== snapshot.key) return;
+          if (!node || projection?.stamp !== stamp || read()?.key !== snapshotKey) return;
           const current = selection.resolve(stamp,node);
           if (current) selection.select(current);
         };
@@ -368,7 +394,7 @@ export function createAuthoringCanvas(document: Document, read: () => AuthoringS
           event.preventDefault();
           const hit = dropTarget(event), catalog = event.dataTransfer?.getData('application/x-uip-catalog'), node = event.dataTransfer?.getData('application/x-uip-node');
           highlight();
-          if (hit && selection.drop && (catalog || node) && projection?.stamp === stamp && read()?.key === snapshot.key)
+          if (hit && selection.drop && (catalog || node) && projection?.stamp === stamp && read()?.key === snapshotKey)
             selection.drop(catalog ? 'catalog' : 'node',catalog || node!,hit.id,hit.position);
         });
         input.addEventListener('click',event => {
@@ -388,7 +414,7 @@ export function createAuthoringCanvas(document: Document, read: () => AuthoringS
           activate(eligible[index < 0 ? step > 0 ? 0 : eligible.length-1 : index+step]);
         });
         const receive = (event: MessageEvent) => {
-          if (event.source !== frame.contentWindow || projection?.stamp !== stamp || read()?.key !== snapshot.key) return;
+          if (event.source !== frame.contentWindow || projection?.stamp !== stamp || read()?.key !== snapshotKey) return;
           const geometry = readCanvasGeometry(event.data,result.token,result.references);
           if (!geometry) return;
           const next = new Map<string,Box>();
@@ -401,7 +427,41 @@ export function createAuthoringCanvas(document: Document, read: () => AuthoringS
         };
         document.defaultView!.addEventListener('message',receive);
         box.append(frame,outline,input);
-        projection = { stamp, targets, frame, outline, height:250, cleanup:()=>document.defaultView!.removeEventListener('message',receive) };
+        const patchParagraph = (next: AuthoringSnapshot, nodeId: string) => {
+          const id = [...result.references].find(([,value]) => value === nodeId)?.[0];
+          if (!id || !frame.contentWindow) return false;
+          const nextResult = projectAuthoringPage(document,next);
+          const nextId = [...nextResult.references].find(([,value]) => value === nodeId)?.[0];
+          if (!nextId) return false;
+          const parsed = new DOMParser().parseFromString(nextResult.html, 'text/html');
+          const paragraph = parsed.querySelector('[data-canvas-node="' + nextId + '"]');
+          if (!paragraph || paragraph.localName !== 'p' || paragraph.querySelector('[data-canvas-node]')) return false;
+          const html = paragraph.innerHTML;
+          if (html.length > 131072) return false;
+          parsed.querySelectorAll('script').forEach(script => script.remove());
+          renderedBody = parsed.body.innerHTML;
+          stamp = selection.capture(); snapshotKey = next.key;
+          if (projection) projection.stamp = stamp;
+          requested = next.key;
+          frame.contentWindow.postMessage({type:'uip-canvas-paragraph',token:result.token,id,html},'*');
+          return true;
+        };
+        const patchStyles = (next: AuthoringSnapshot) => {
+          if (!frame.contentWindow) return false;
+          const candidate = projectAuthoringPage(document,next);
+          if (candidate.references.size !== result.references.size || [...result.references].some(([key,value]) => candidate.references.get(key) !== value)) return false;
+          const parsed = new DOMParser().parseFromString(candidate.html,'text/html');
+          parsed.querySelectorAll('script').forEach(script => script.remove());
+          if (parsed.body.innerHTML !== renderedBody) return false;
+          const css = parsed.querySelector('head style')?.textContent;
+          if (css === undefined || css.length > 262144 || /@import|url\s*\(|expression\s*\(/i.test(css)) return false;
+          stamp = selection.capture(); snapshotKey = next.key;
+          if (projection) projection.stamp = stamp;
+          requested = next.key;
+          frame.contentWindow.postMessage({type:'uip-canvas-styles',token:result.token,css},'*');
+          return true;
+        };
+        projection = { stamp, targets, frame, outline, height:250, cleanup:()=>document.defaultView!.removeEventListener('message',receive), patchParagraph, patchStyles };
         stage.append(box);
         syncControls();
         resize();
@@ -414,6 +474,10 @@ export function createAuthoringCanvas(document: Document, read: () => AuthoringS
     });
   }
 
-  return { host, refresh, highlight, invalidate, dispose() { observer.disconnect(); invalidate(); } };
+  function refreshParagraph(nodeId: string) {
+    const snapshot = read();
+    if (!snapshot || !projection || !projection.patchParagraph(snapshot,nodeId)) refresh();
+  }
+  return { host, refresh, refreshParagraph, highlight, invalidate, dispose() { observer.disconnect(); invalidate(); } };
 }
 
