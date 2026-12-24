@@ -2,12 +2,25 @@
 (() => {
   // node_modules/@ui-base/core/src/utils.js
   var idCounter = 0;
+  var TRUE_VALUES = /* @__PURE__ */ new Set(["true", "1", "yes", "y", "on", "checked"]);
+  var FALSE_VALUES = /* @__PURE__ */ new Set(["false", "0", "no", "n", "off", "unchecked"]);
   function createId(prefix = "mt") {
     idCounter += 1;
     return `${prefix}-${idCounter}`;
   }
   function escapeHtml(value) {
     return String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+  }
+  function parseBoolean(value, defaultValue = false) {
+    if (value === true || value === false) return value;
+    if (value === null || value === void 0) return defaultValue;
+    const normalized = String(value).trim().toLowerCase();
+    if (TRUE_VALUES.has(normalized)) return true;
+    if (FALSE_VALUES.has(normalized)) return false;
+    return defaultValue;
+  }
+  function booleanToAttribute(value) {
+    return parseBoolean(value) ? "true" : "false";
   }
   function defineUiBaseElement(tagName, elementClass) {
     installCssClassProperty(elementClass);
@@ -82,6 +95,37 @@
   }
   function mergeIds(...ids) {
     return ids.flatMap((value) => String(value ?? "").split(/\s+/)).map((value) => value.trim()).filter(Boolean).filter((value, index, array) => array.indexOf(value) === index).join(" ");
+  }
+
+  // node_modules/@ui-base/core/src/localization.js
+  var defaultLocale = "en";
+  var currentLocale = defaultLocale;
+  var messageCatalog = /* @__PURE__ */ new Map([
+    [defaultLocale, {
+      "common.help": "Help",
+      "common.close": "Close",
+      "common.menu": "Menu",
+      "common.openMenu": "Open menu",
+      "common.closeMenu": "Close menu",
+      "common.required": "Required",
+      "common.invalid": "Invalid",
+      "toggle.null": "N/A",
+      "toggle.true": "\u2713",
+      "toggle.false": "\u2715",
+      "toggle.nullAria": "Not applicable",
+      "toggle.trueAria": "Yes",
+      "toggle.falseAria": "No",
+      "checkbox.defaultLabel": "Checkbox",
+      "form.submit": "Submit",
+      "form.next": "Next",
+      "form.previous": "Previous"
+    }]
+  ]);
+  function getUiBaseMessage(key, fallback = "", locale = currentLocale) {
+    const normalizedKey = String(key || "");
+    const preferred = messageCatalog.get(locale) || {};
+    const defaults = messageCatalog.get(defaultLocale) || {};
+    return preferred[normalizedKey] ?? defaults[normalizedKey] ?? fallback;
   }
 
   // node_modules/@ui-base/core/src/validation.js
@@ -350,7 +394,7 @@
   defineUiBaseElement("uib-heading", UibHeading);
 
   // node_modules/@ui-base/ui/src/actions/uib-action-button.js
-  var FALSE_VALUES = /* @__PURE__ */ new Set(["false", "0", "no", "off"]);
+  var FALSE_VALUES2 = /* @__PURE__ */ new Set(["false", "0", "no", "off"]);
   var styles2 = `
 :host{display:inline-flex;font-family:var(--uib-font-family-sans,Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif)}*,*::before,*::after{box-sizing:border-box}.button{display:inline-flex;align-items:center;justify-content:center;gap:.45rem;min-height:var(--uib-action-min-height,2.9rem);padding:var(--uib-action-padding,.78rem 1.08rem);border:1px solid var(--uib-action-border,rgba(19,41,75,.18));border-radius:var(--uib-action-radius,999px);background:var(--uib-action-bg,#fff);color:var(--uib-action-color,var(--uib-color-ink,#13294b));box-shadow:var(--uib-action-shadow,0 12px 24px rgba(10,31,68,.1));cursor:pointer;font:inherit;font-weight:var(--uib-action-font-weight,900);line-height:1.1;text-decoration:none;transition:transform 140ms ease,box-shadow 140ms ease,background-color 140ms ease,border-color 140ms ease,color 140ms ease}.button:hover:not([aria-disabled="true"]){transform:translateY(-1px);box-shadow:var(--uib-action-shadow-hover,0 16px 30px rgba(10,31,68,.14))}.button:focus-visible{outline:none;box-shadow:var(--uib-focus-ring,0 0 0 4px rgba(23,74,139,.25)),var(--uib-action-shadow,0 12px 24px rgba(10,31,68,.1))}.button[aria-disabled="true"]{cursor:not-allowed;opacity:.55;transform:none}.button--primary{--uib-action-bg:var(--uib-color-primary,#174a8b);--uib-action-color:var(--uib-color-primary-contrast,#fff);--uib-action-border:var(--uib-color-primary,#174a8b)}.button--secondary{--uib-action-bg:var(--uib-color-surface,#fff);--uib-action-color:var(--uib-color-ink,#13294b);--uib-action-border:var(--uib-color-border-strong,#aab8cc)}.button--tertiary{--uib-action-bg:transparent;--uib-action-shadow:none;--uib-action-border:transparent;--uib-action-color:var(--uib-color-primary,#174a8b)}.button--destructive{--uib-action-bg:var(--uib-color-danger,#b4232a);--uib-action-color:#fff;--uib-action-border:var(--uib-color-danger,#b4232a)}.icon{display:inline-grid;place-items:center;min-width:1em}.label{overflow-wrap:anywhere}
 `;
@@ -358,7 +402,7 @@
     if (!element.hasAttribute(name)) return fallback;
     const value = element.getAttribute(name);
     if (value === "") return true;
-    return !FALSE_VALUES.has(String(value).trim().toLowerCase());
+    return !FALSE_VALUES2.has(String(value).trim().toLowerCase());
   }
   function safeHref(value) {
     const href = String(value ?? "").trim();
@@ -1833,4 +1877,287 @@ uib-label{display:inline-flex;max-width:100%;font-family:var(--uib-font-family-s
     static defaultLabel = "Phone";
   };
   defineFormControl("uib-forms-phone", UibFormsPhone);
+
+  // node_modules/@ui-base/forms/src/controls/uib-forms-number.js
+  var UibFormsNumber = class extends UibFormControlBase {
+    static inputType = "number";
+    static defaultLabel = "Number";
+  };
+  defineFormControl("uib-forms-number", UibFormsNumber);
+
+  // node_modules/@ui-base/forms/src/controls/uib-forms-select.js
+  var UibFormsSelect = class extends UibFormControlBase {
+    static inputType = "select";
+    static controlKind = "select";
+    static defaultLabel = "Select";
+  };
+  defineFormControl("uib-forms-select", UibFormsSelect);
+
+  // node_modules/@ui-base/ui/src/forms/uib-checkbox.js
+  var styles5 = `
+:host{--uib-checkbox-text:var(--uib-color-ink,#13294b);--uib-checkbox-muted:var(--uib-color-muted,#53657f);--uib-checkbox-background:var(--uib-color-surface,#fff);--uib-checkbox-border:var(--uib-color-border-strong,#aab8cc);--uib-checkbox-border-strong:var(--uib-color-primary,#174a8b);--uib-checkbox-checked:var(--uib-color-success,#2e7d32);--uib-checkbox-focus:var(--uib-focus-ring,0 0 0 4px rgba(23,74,139,.25));display:block;color:var(--uib-checkbox-text);font-family:var(--uib-font-family-sans,Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif)}*,*::before,*::after{box-sizing:border-box}.uib-checkbox{display:inline-flex;align-items:flex-start;gap:.55rem;min-height:1.8rem;max-width:100%;cursor:pointer;line-height:1.45}.uib-checkbox__input{width:1.05rem;height:1.05rem;min-width:1.05rem;margin:.17rem 0 0;padding:0;border:1px solid var(--uib-checkbox-border);border-radius:.3rem;background:var(--uib-checkbox-background);accent-color:var(--uib-checkbox-checked);cursor:pointer}.uib-checkbox__input:focus-visible{outline:none;box-shadow:var(--uib-checkbox-focus)}.uib-checkbox__content{display:grid;gap:.12rem;min-width:0}.uib-checkbox__label-row{display:inline-flex;gap:.35rem;align-items:center;min-width:0}.uib-checkbox__label{font-weight:800;overflow-wrap:anywhere}.uib-checkbox__required{color:var(--uib-color-danger,#b4232a);font-weight:900}.uib-checkbox__hint{color:var(--uib-checkbox-muted);font-size:var(--uib-font-size-sm,.875rem)}.uib-checkbox__error{color:var(--uib-color-danger,#b4232a);font-size:var(--uib-font-size-sm,.875rem)}.uib-checkbox--disabled,.uib-checkbox--readonly{cursor:not-allowed;opacity:.62}.uib-checkbox--disabled .uib-checkbox__input,.uib-checkbox--readonly .uib-checkbox__input{cursor:not-allowed}:host([invalid]) .uib-checkbox__input{border-color:var(--uib-color-danger,#b4232a)}@media(max-width:420px){.uib-checkbox{width:100%}}
+`;
+  var UibCheckbox = class extends UibBaseElement {
+    static formAssociated = true;
+    static get observedAttributes() {
+      return [...UibBaseElement.commonAttributes, "value", "checked", "hint"];
+    }
+    constructor() {
+      super();
+      this._value = false;
+      this._initialized = false;
+      this._reflecting = false;
+      this._internals = null;
+      try {
+        if (typeof this.attachInternals === "function") this._internals = this.attachInternals();
+      } catch {
+        this._internals = null;
+      }
+      this.attachShadow({ mode: "open" });
+    }
+    connectedCallback() {
+      if (!this._initialized) this._initializeValueFromAttributes();
+      this._updateFormValue();
+      this.render();
+    }
+    attributeChangedCallback(name, oldValue, newValue) {
+      if (oldValue === newValue || this._reflecting) return;
+      if (name === "value") {
+        this._setValue(newValue, { emit: false, reflect: false });
+        return;
+      }
+      if (name === "checked") {
+        this._setValue(this.hasAttribute("checked"), { emit: false, reflect: false });
+        return;
+      }
+      if (this.isConnected) this.render();
+    }
+    get value() {
+      return this._value === true;
+    }
+    set value(value) {
+      this._setValue(value, { emit: false, reflect: true });
+    }
+    get checked() {
+      return this.value;
+    }
+    set checked(value) {
+      this._setValue(value, { emit: false, reflect: true });
+    }
+    get hint() {
+      return this.getAttribute("hint") || "";
+    }
+    set hint(value) {
+      if (value === null || value === void 0) this.removeAttribute("hint");
+      else this.setAttribute("hint", String(value));
+    }
+    formResetCallback() {
+      this._initialized = false;
+      this._initializeValueFromAttributes();
+      this.render();
+    }
+    _initializeValueFromAttributes() {
+      if (this.hasAttribute("value")) {
+        this._setValue(this.getAttribute("value"), { emit: false, reflect: false });
+        return;
+      }
+      this._setValue(this.hasAttribute("checked"), { emit: false, reflect: false });
+    }
+    _setValue(value, options = {}) {
+      const { emit = false, reflect = false } = options;
+      const oldValue = this.value;
+      const newValue = parseBoolean(value, false);
+      this._value = newValue;
+      this._initialized = true;
+      this._updateFormValue();
+      if (reflect) this._reflectValue();
+      if (this.isConnected) this.render();
+      if (emit && oldValue !== newValue) this.emitValueChange("uib-checkbox-change", oldValue, newValue);
+    }
+    _reflectValue() {
+      this._reflecting = true;
+      this.setAttribute("value", booleanToAttribute(this._value));
+      this.toggleAttribute("checked", this._value);
+      this._reflecting = false;
+    }
+    _updateFormValue() {
+      if (!this._internals || typeof this._internals.setFormValue !== "function") return;
+      this._internals.setFormValue(String(this.value));
+    }
+    _handleInputChange(event) {
+      if (this.disabled || this.readonly) return;
+      this._setValue(event.currentTarget.checked, { emit: true, reflect: true });
+    }
+    render() {
+      const labelText = this.label || this.getAttribute("aria-label") || getUiBaseMessage("checkbox.defaultLabel", "Checkbox");
+      const labelMarkup = this.hasAttribute("label") || this.hasAttribute("aria-label") ? escapeHtml(labelText) : `<slot>` + escapeHtml(labelText) + `</slot>`;
+      const helpId = this.help ? `${this.componentId}-help` : "";
+      const errorId = this.error || this.invalid ? `${this.componentId}-error` : "";
+      const describedBy = this.describedBy(helpId, errorId);
+      const hintMarkup = this.hint ? `<span class="uib-checkbox__hint" part="hint">` + escapeHtml(this.hint) + `</span>` : "";
+      const helpMarkup = this.help ? `<uib-help id="` + helpId + `" text="` + escapeHtml(this.help) + `" mode="` + escapeHtml(this.helpMode) + `"></uib-help>` : "";
+      const errorMarkup = errorId ? `<span id="` + errorId + `" class="uib-checkbox__error" part="error">` + escapeHtml(this.error || `${labelText} is invalid.`) + `</span>` : "";
+      const disabledClass = this.disabled ? " uib-checkbox--disabled" : "";
+      const readonlyClass = this.readonly ? " uib-checkbox--readonly" : "";
+      const described = describedBy ? `aria-describedby="${escapeHtml(describedBy)}"` : "";
+      this.shadowRoot.innerHTML = `<style> ` + styles5 + ` </style><label class="uib-checkbox` + disabledClass + readonlyClass + `" part="field"><input class="uib-checkbox__input" part="input" type="checkbox" ` + (this.value ? "checked" : "") + ` ` + (this.disabled ? "disabled" : "") + ` ` + (this.required ? "required" : "") + ` ` + described + ` aria-invalid="` + (this.invalid ? "true" : "false") + `" /><span class="uib-checkbox__content" part="content"><span class="uib-checkbox__label-row"><span class="uib-checkbox__label" part="label"> ` + labelMarkup + ` </span> ` + (this.required ? '<span class="uib-checkbox__required" aria-hidden="true">*</span>' : "") + ` ` + helpMarkup + ` </span> ` + hintMarkup + ` ` + errorMarkup + ` </span></label>`;
+      this.shadowRoot.querySelector("input")?.addEventListener("change", (event) => this._handleInputChange(event));
+    }
+  };
+  defineUiBaseElement("uib-checkbox", UibCheckbox);
+
+  // node_modules/@ui-base/forms/src/controls/uib-forms-checkbox.js
+  var styles6 = `
+:host{display:block}
+uib-checkbox{display:block}
+`;
+  var UibFormsCheckbox = class extends UibBaseElement {
+    static formAssociated = true;
+    static get observedAttributes() {
+      return [
+        ...UibBaseElement.commonAttributes,
+        "checked",
+        "value",
+        "hint"
+      ];
+    }
+    constructor() {
+      super();
+      this._defaultChecked = null;
+      this._internals = null;
+      try {
+        if (typeof this.attachInternals === "function") this._internals = this.attachInternals();
+      } catch {
+        this._internals = null;
+      }
+      this.attachShadow({ mode: "open" });
+    }
+    connectedCallback() {
+      if (this._defaultChecked === null) this._defaultChecked = this.hasAttribute("checked");
+      this._updateFormValue();
+      this.render();
+    }
+    attributeChangedCallback() {
+      if (this.isConnected) {
+        this._updateFormValue();
+        this.render();
+      }
+    }
+    get checked() {
+      return this.hasAttribute("checked");
+    }
+    set checked(value) {
+      this.toggleAttribute("checked", Boolean(value));
+    }
+    get value() {
+      return this.getAttribute("value") || "on";
+    }
+    set value(value) {
+      if (value === null || value === void 0) this.removeAttribute("value");
+      else this.setAttribute("value", String(value));
+    }
+    get hint() {
+      return this.getAttribute("hint") || "";
+    }
+    set hint(value) {
+      if (value === null || value === void 0) this.removeAttribute("hint");
+      else this.setAttribute("hint", String(value));
+    }
+    formResetCallback() {
+      this.checked = this._defaultChecked === true;
+      this._updateFormValue();
+      this.render();
+    }
+    _updateFormValue() {
+      if (this._internals && typeof this._internals.setFormValue === "function") {
+        this._internals.setFormValue(this.checked ? this.value : null);
+      }
+    }
+    _validation() {
+      if (this.required && !this.checked) {
+        return {
+          valid: false,
+          message: this.error || `${this.label || this.name || "Checkbox"} is required.`
+        };
+      }
+      return { valid: true, message: "" };
+    }
+    checkValidity() {
+      const result = this._validation();
+      this.invalid = !result.valid;
+      if (!result.valid) this._emitCommonControlEvent("invalid", null, { validation: result });
+      return result.valid;
+    }
+    _eventDetail(extra = {}) {
+      return {
+        name: this.name,
+        checked: this.checked,
+        value: this.checked ? this.value : "",
+        ...extra
+      };
+    }
+    _emitCommonControlEvent(type, sourceEvent = null, extra = {}) {
+      this.dispatchEvent(new CustomEvent(type, {
+        bubbles: true,
+        composed: true,
+        cancelable: sourceEvent?.cancelable ?? false,
+        detail: this._eventDetail({ sourceEvent, ...extra })
+      }));
+    }
+    _emitKeyboardEvent(type, event) {
+      this.dispatchEvent(new KeyboardEvent(type, {
+        key: event.key,
+        code: event.code,
+        location: event.location,
+        repeat: event.repeat,
+        isComposing: event.isComposing,
+        ctrlKey: event.ctrlKey,
+        shiftKey: event.shiftKey,
+        altKey: event.altKey,
+        metaKey: event.metaKey,
+        bubbles: true,
+        composed: true,
+        cancelable: event.cancelable
+      }));
+    }
+    _syncFromUiCheckbox(event) {
+      event.stopPropagation();
+      const oldValue = this.checked;
+      const newValue = Boolean(event.detail?.newValue ?? event.currentTarget.checked);
+      if (oldValue !== newValue) this.checked = newValue;
+      this._updateFormValue();
+      return { oldValue, newValue };
+    }
+    _handleUiCheckboxChange(event) {
+      const { oldValue, newValue } = this._syncFromUiCheckbox(event);
+      this.checkValidity();
+      const detail = this._eventDetail({ oldValue, newValue });
+      this.emitMtEvent("input", detail);
+      this.emitMtEvent("change", detail);
+      this.emitMtEvent("uib-forms-checkbox-change", detail);
+    }
+    _bindUiCheckboxEvents(control) {
+      if (!control) return;
+      control.addEventListener("uib-checkbox-change", (event) => this._handleUiCheckboxChange(event));
+      control.addEventListener("change", (event) => event.stopPropagation());
+      control.addEventListener("focus", (event) => this._emitCommonControlEvent("focus", event));
+      control.addEventListener("blur", (event) => this._emitCommonControlEvent("blur", event));
+      control.addEventListener("focusin", (event) => this._emitCommonControlEvent("focusin", event));
+      control.addEventListener("focusout", (event) => this._emitCommonControlEvent("focusout", event));
+      control.addEventListener("keydown", (event) => this._emitKeyboardEvent("keydown", event));
+      control.addEventListener("keyup", (event) => this._emitKeyboardEvent("keyup", event));
+      control.addEventListener("invalid", (event) => this._emitCommonControlEvent("invalid", event));
+    }
+    render() {
+      const validation = this._validation();
+      const shouldShowError = this.invalid || !validation.valid;
+      const errorText = this.error || validation.message;
+      const label = this.label || this.textContent.trim() || this.name || "Checkbox";
+      const ariaLabel = this.ariaLabel || "";
+      const ariaDescribedBy = this.describedBy();
+      this.shadowRoot.innerHTML = `<style>` + styles6 + `</style><uib-checkbox exportparts="field,input,content,label,required,hint,help,error" ` + (this.checked ? "checked" : "") + ` ` + (this.disabled ? "disabled" : "") + ` ` + (this.readonly ? "readonly" : "") + ` ` + (this.required ? "required" : "") + ` ` + (this.invalid || !validation.valid ? "invalid" : "") + ` label="` + escapeHtml(label) + `" help="` + escapeHtml(this.help) + `" help-mode="` + escapeHtml(this.helpMode || "tooltip") + `" hint="` + escapeHtml(this.hint) + `" error="` + (shouldShowError ? escapeHtml(errorText) : "") + `" ` + (ariaLabel ? `aria-label="${escapeHtml(ariaLabel)}"` : "") + ` ` + (ariaDescribedBy ? `aria-describedby="${escapeHtml(ariaDescribedBy)}"` : "") + ` ></uib-checkbox>`;
+      this._bindUiCheckboxEvents(this.shadowRoot.querySelector("uib-checkbox"));
+    }
+  };
+  defineUiBaseElement("uib-forms-checkbox", UibFormsCheckbox);
 })();

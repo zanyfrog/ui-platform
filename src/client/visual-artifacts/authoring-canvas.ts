@@ -101,6 +101,9 @@ export function projectAuthoringPage(document: Document, snapshot: AuthoringSnap
         ['@ui-base/forms:uib-forms-textarea','uib-forms-textarea'],
         ['@ui-base/forms:uib-forms-email','uib-forms-email'],
         ['@ui-base/forms:uib-forms-phone','uib-forms-phone'],
+        ['@ui-base/forms:uib-forms-number','uib-forms-number'],
+        ['@ui-base/forms:uib-forms-select','uib-forms-select'],
+        ['@ui-base/forms:uib-forms-checkbox','uib-forms-checkbox'],
       ]);
       const admitted = id && trusted.get(id) === tag && component.tagName === tag;
       const output = inert.createElement(admitted ? tag : 'span');

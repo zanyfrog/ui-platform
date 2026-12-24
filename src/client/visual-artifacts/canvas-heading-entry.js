@@ -5,3 +5,6 @@ import '@ui-base/forms/textbox';
 import '@ui-base/forms/textarea';
 import '@ui-base/forms/email';
 import '@ui-base/forms/phone';
+import '@ui-base/forms/number';
+import '@ui-base/forms/select';
+import '@ui-base/forms/checkbox';
