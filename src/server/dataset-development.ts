@@ -16,6 +16,7 @@ import { V1_AUTHORITY_ID } from './v1-development-policy.js';
 import { platformRoot } from './paths.js';
 import type { AuthoringDatasetSchema, DatasetDevelopmentStatus } from '../shared/dataset-authoring.js';
 import type { AssignmentReferences } from './assignment-reference.js';
+import { datasetAdministrationResource } from './dataset-administration-resource.js';
 
 type Deployment = { sourceChecksum: string; config: BuilderDevelopmentHostConfig };
 function reject(code: string, status = 409): never { throw new EditorRequestError(status, code, code.replaceAll('_', ' ')); }
@@ -83,7 +84,7 @@ export class DatasetDevelopment {
                 ...(action === 'migration/preview' || action === 'migration/apply' ? ['selectedDefault'] : []),
         ...(action === 'migration/apply' ? ['previewToken', 'mode', 'fillApproved'] : [])];
       if (Object.keys(input).some(k => !allowedKeys.includes(k)) || !['GET', 'POST'].includes(req.method ?? '')) reject('DATASET_REQUEST_INVALID', 400);
-      const resource = { authorityId: V1_AUTHORITY_ID, applicationId: appId, kind: 'artifact' as const, id: 'datasets', parentId: appId };
+      const resource = datasetAdministrationResource(V1_AUTHORITY_ID, appId);
       const permission = mutation ? ['apply', 'connect', 'assignment', 'migration/preview', 'migration/apply'].includes(action) ? 'ui.artifact.admin' : 'ui.artifact.edit' : 'ui.artifact.view';
       const authority = this.options.identity.captureAdmission(req, permission, resource);
       const admit = async () => {

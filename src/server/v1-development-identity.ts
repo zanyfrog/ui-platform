@@ -17,6 +17,7 @@ import type { SecurityDocument, SecurityRecord, SecurityScope } from '@ui-platfo
 import { developmentSecurityConfiguration, developmentSecurityScopes } from './v1-security-administration.js';
 import { pilot, pilotRecordIds } from '../shared/pilot-administration.js';
 import { roleAdministrationState } from './role-administration.js';
+import { datasetAdministrationResource } from './dataset-administration-resource.js';
 import type { DevelopmentApplicationRegistry } from './development-application-registry.js';
 
 type Session = { token: string; csrf: string; revision: string; userId: string | null; expires: number };
@@ -211,7 +212,9 @@ export class V1DevelopmentIdentity {
         const snapshot = this.store.snapshot();
         if (snapshot.revision !== policyRevision) throw new Error('ADMIN_AUTHORITY_CHANGED');
         res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(
-          roleAdministrationState(snapshot.documents, applicationId, this.currentUser(req)!, snapshot.revision)));
+          roleAdministrationState(snapshot.documents, applicationId, this.currentUser(req)!, snapshot.revision,
+            developmentSecurityConfiguration, developmentSecurityScopes,
+            [{ name: 'Dataset administration', resource: datasetAdministrationResource(V1_AUTHORITY_ID, applicationId) }])));
         return true;
       }
       if (parts[3] === 'security' && parts[4] === 'pilot-status' && parts.length === 5 && req.method === 'GET') {
