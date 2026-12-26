@@ -5,6 +5,7 @@ import { createCanvasAdmission, canvasPageMatches } from './canvas-admission.js'
 import { placeManagedNode } from './placement.js';
 import { createAuthoringCanvas, type AuthoringSnapshot } from './authoring-canvas.js';
 import { WorkingCopySelection } from './working-copy-selection.js';
+import { assertNoConfiguredPasswordValue } from './password-source-validation.js';
 import { traceBuilder } from '../builder-workspace/performance-trace.js';
 import { mountPageEditingLayout } from './page-editing-layout.js';
 import { isPageRootSection, removeNodeAttribute, removeManagedNode, insertNode, isWrapper, moveNode, duplicateSection, parseMetadata, parseSource, readNodeSettings, setNodeSetting, setNodeAttribute, setHeadingLevel, regions, recommendedRegionIds, legacyPackageSettingContracts } from '@ui-platform/visual-artifacts';
@@ -979,6 +980,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     if (!retained) {
       const record = { bundle, kind, lifecycle: undefined! as EditingLifecycle<ArtifactFiles>, saveRequest: undefined as SourceRequest | undefined, selection: new WorkingCopySelection() };
       record.lifecycle = new EditingLifecycle(bundle.files, async candidate => {
+        assertNoConfiguredPasswordValue(candidate.source);
         const authorized = record.saveRequest;
         if (!authorized) throw new Error('The original authorized editing context is required.');
         const stamp = { record, epoch: cardEpoch, selection: cardSelectionGeneration, context: savedCardContextKey(readCardContext()), editing: record.lifecycle.generation };

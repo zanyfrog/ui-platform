@@ -14,5 +14,7 @@ it.each(['email', 'phone'])('admits and projects the trusted existing %s compone
   const result = projectAuthoringPage(document, { key: name, source, metadata: JSON.stringify({ kind: 'page', artifactId: 'p' }), artifactId: 'p', partial: false, components: [{ id: definition.identity.componentId, tagName: tag, definition }] });
   expect(new DOMParser().parseFromString(result.html, 'text/html').querySelector(tag)?.getAttribute('label')).toBe('Contact');
   expect(result.html).toContain(`defineFormControl("${tag}"`);
-  expect(readFileSync('node_modules/@ui-base/forms/package.json', 'utf8')).toContain('0.1.4');
+  const installed = JSON.parse(readFileSync('node_modules/@ui-base/forms/package.json', 'utf8'));
+  expect(installed.name).toBe(nativeFormsName);
+  expect(installed.version).toBe(entry?.version);
 });

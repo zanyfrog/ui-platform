@@ -97,6 +97,12 @@ export function projectAuthoringPage(document: Document, snapshot: AuthoringSnap
         ['@ui-base/ui:uib-heading','uib-heading'],
         ['@ui-base/ui:uib-action-button','uib-action-button'],
         ['@ui-base/ui:uib-panel','uib-panel'],
+        ['@ui-base/ui:uib-stack','uib-stack'],
+        ['@ui-base/ui:uib-grid','uib-grid'],
+        ['@ui-base/ui:uib-row','uib-row'],
+        ['@ui-base/ui:uib-column','uib-column'],
+        ['@ui-base/ui:uib-splitter','uib-splitter'],
+        ['@ui-base/ui:uib-accordion','uib-accordion'],
         ['@ui-base/forms:uib-forms-textbox','uib-forms-textbox'],
         ['@ui-base/forms:uib-forms-textarea','uib-forms-textarea'],
         ['@ui-base/forms:uib-forms-email','uib-forms-email'],
@@ -104,6 +110,13 @@ export function projectAuthoringPage(document: Document, snapshot: AuthoringSnap
         ['@ui-base/forms:uib-forms-number','uib-forms-number'],
         ['@ui-base/forms:uib-forms-select','uib-forms-select'],
         ['@ui-base/forms:uib-forms-checkbox','uib-forms-checkbox'],
+        ['@ui-base/forms:uib-forms-date','uib-forms-date'],
+        ['@ui-base/forms:uib-forms-password','uib-forms-password'],
+        ['@ui-base/forms:uib-forms-rich-text','uib-forms-rich-text'],
+        ['@ui-base/forms:uib-forms-display-field','uib-forms-display-field'],
+        ['@ui-base/forms:uib-forms-form','uib-forms-form'],
+        ['@ui-base/forms:uib-forms-field','uib-forms-field'],
+        ['@ui-base/forms:uib-forms-input-group','uib-forms-input-group'],
       ]);
       const admitted = id && trusted.get(id) === tag && component.tagName === tag;
       const output = inert.createElement(admitted ? tag : 'span');
@@ -115,7 +128,7 @@ export function projectAuthoringPage(document: Document, snapshot: AuthoringSnap
         for (const [name,contract] of Object.entries(contracts)) {
           const binding = component.definition?.builder.settings[name]?.binding;
           const attribute = binding?.kind === 'attribute' ? binding.name : !component.definition ? name : undefined;
-          if (!attribute || !/^[a-z][a-z0-9-]*$/.test(attribute) || ['href','src','action','action-token','target','rel','style'].includes(attribute)) continue;
+          if (!attribute || !/^[a-z][a-z0-9-]*$/.test(attribute) || ['href','src','action','action-token','target','rel','style'].includes(attribute) || (tag === 'uib-forms-password' && attribute === 'value')) continue;
           const value = values[name] ?? contract.default;
           if (value === undefined || value === null || valueErrors(value,contract,name).length) continue;
           if (typeof value === 'boolean') { if (value) output.setAttribute(attribute,''); }

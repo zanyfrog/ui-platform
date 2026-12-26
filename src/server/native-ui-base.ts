@@ -14,17 +14,23 @@ const admitted = [
   { tag: 'uib-action-button', id: '@ui-base/ui:uib-action-button', module: './src/actions/uib-action-button.js' },
   { tag: 'uib-heading', id: '@ui-base/ui:uib-heading', module: './src/content/uib-heading.js' },
 ] as const;
+// Executable admission remains explicit; configuration comes from the
+// installed UI Base definitions rather than a second property schema.
+const admittedLayouts = ['stack', 'grid', 'row', 'column', 'splitter', 'accordion'].map(name => ({
+  tag: 'uib-' + name, id: nativeUiBaseName + ':uib-' + name,
+  module: './src/layout/uib-' + name + '.js',
+}));
 export const nativeFormsName = '@ui-base/forms';
-const forms = ['form', 'textbox', 'textarea', 'email', 'phone', 'number', 'checkbox', 'display-field', 'select'].map(name => ({
+const forms = ['form', 'textbox', 'textarea', 'email', 'phone', 'number', 'checkbox', 'display-field', 'select', 'date', 'password', 'rich-text', 'field', 'input-group'].map(name => ({
   tag: 'uib-forms-' + name, id: nativeFormsName + ':uib-forms-' + name,
-  module: name === 'form' ? './src/uib-forms-form.js' : './src/' + (name === 'display-field' ? 'display/' : 'controls/') + 'uib-forms-' + name + '.js',
+  module: name === 'form' ? './src/uib-forms-form.js' : './src/' + (name === 'display-field' ? 'display/' : ['field', 'input-group'].includes(name) ? 'layout/' : 'controls/') + 'uib-forms-' + name + '.js',
 }));
 
 /** Native manifest projection, not a fabricated Platform service manifest.
  * Only an explicit versioned platform-only declaration activates these entries. */
 export async function nativeUiBaseEntry(platform: string, declaration?: AppPackageDeclaration, packageName = nativeUiBaseName): Promise<AppPackageListEntry | undefined> {
   if (![nativeUiBaseName, nativeFormsName].includes(packageName)) throw new Error('Unsupported native package.');
-  const contracts = packageName === nativeFormsName ? forms : admitted;
+  const contracts = packageName === nativeFormsName ? forms : [...admitted, ...admittedLayouts];
   const root = path.join(platform, 'node_modules', packageName);
   const physical = async (file: string) => {
     if ((await lstat(file)).isSymbolicLink() || (await realpath(file)).toLowerCase() !== path.resolve(file).toLowerCase()) throw new NativeUiBasePathError();
@@ -37,7 +43,10 @@ export async function nativeUiBaseEntry(platform: string, declaration?: AppPacka
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
   const components: ComponentManifestEntry[] = [];
   // Existing 0.5.1 installations retain their accepted two-component contract.
-  const selectedContracts = packageName === nativeUiBaseName && !isVersionCompatible(metadata.version, '^0.5.2') ? admitted.slice(0, 2) : contracts;
+  const selectedContracts = packageName === nativeUiBaseName && !isVersionCompatible(metadata.version, '^0.5.2') ? admitted.slice(0, 2)
+    : packageName === nativeUiBaseName && !isVersionCompatible(metadata.version, '^0.5.3') ? admitted
+    : packageName === nativeFormsName && !isVersionCompatible(metadata.version, '^0.1.5') ? forms.filter(entry => !['uib-forms-date', 'uib-forms-password', 'uib-forms-rich-text', 'uib-forms-field', 'uib-forms-input-group'].includes(entry.tag))
+    : packageName === nativeFormsName && !isVersionCompatible(metadata.version, '^0.1.6') ? forms.filter(entry => !['uib-forms-rich-text', 'uib-forms-field', 'uib-forms-input-group'].includes(entry.tag)) : contracts;
   for (const expected of selectedContracts) {
     const matches = manifest.components?.filter((c: ComponentManifestEntry) => c.tagName === expected.tag) ?? [];
     if (matches.length !== 1) throw new Error('Native component contract is missing or ambiguous.');
@@ -58,5 +67,5 @@ export async function nativeUiBaseEntry(platform: string, declaration?: AppPacka
 }
 
 export function assertNativeUiBaseModule(modulePath: string, packageName = nativeUiBaseName): void {
-  if (!(packageName === nativeFormsName ? forms : admitted).some(entry => entry.module === modulePath)) throw new Error('Only explicitly admitted native entry modules are available.');
+  if (!(packageName === nativeFormsName ? forms : [...admitted, ...admittedLayouts]).some(entry => entry.module === modulePath)) throw new Error('Only explicitly admitted native entry modules are available.');
 }

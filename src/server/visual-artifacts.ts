@@ -9,6 +9,7 @@ import { appPath } from './applications.js';
 import { appsDir, platformRoot } from './paths.js';
 import { readRoleBundle, saveRoleBundle, recoverRoleBundleRoot, type RoleBundleLocation, type RoleBundleReadOptions } from '@ui-platform/artifacts/storage';
 import { withApplicationMutation } from './composition-lock.js';
+import { assertNoPersistedPasswordValue } from './password-source-validation.js';
 
 export const platformComponentsRoot = path.join(platformRoot, 'components');
 const roles = { source: '.html', css: '.css', metadata: '.visual.json', fixtures: '.fixtures.json', code: '.functions.ts' } as const;
@@ -154,6 +155,7 @@ export class VisualArtifactService {
       let publicationAttempted = false;
       try {
         const prepared = await prepare(structuredClone(metadata)), files = structuredClone(prepared.files);
+        assertNoPersistedPasswordValue(files.source);
         if (Object.keys(files).length !== Object.keys(roles).length || Object.keys(roles).some(role => typeof files[role as keyof ArtifactFiles] !== 'string')) throw new Error('A complete five-role Page candidate is required.');
         const parsed = parseMetadata(files.metadata);
         if (!parsed.metadata || parsed.diagnostics.some(d => d.severity === 'error') || (['artifactId', 'kind', 'name', 'displayName', 'route', 'shellId', 'routeId'] as const).some(key => parsed.metadata![key] !== metadata[key])) throw new Error('Complete Page candidate must retain the newly generated destination identity.');
@@ -191,6 +193,7 @@ export class VisualArtifactService {
     if (!expectedHash || hash(previousFiles) !== expectedHash) throw Object.assign(new Error('Visual Artifact changed on disk. Reload or recover your editor changes before saving.'), { status: 409 });
     const staged = structuredClone(files);
     if (Object.keys(staged).length !== Object.keys(roles).length || Object.keys(roles).some(role => typeof staged[role as keyof ArtifactFiles] !== 'string')) throw new Error('A complete Visual role candidate is required.');
+    assertNoPersistedPasswordValue(staged.source);
     if (!options.repair && (!options.validate || !options.admit)) throw new Error('Normal Visual saves require complete validation and original authority admission.');
     await saveRoleBundle(location, { expectedChecksum: original.checksum, files: Object.fromEntries(Object.entries(roles).map(([role, extension]) => [stem + extension, staged[role as keyof ArtifactFiles]])),
       validate: async () => {

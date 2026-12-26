@@ -21,10 +21,13 @@ it('retains physical 0.5.1 Card/Panel compatibility and refuses the preexisting 
 });
 it('admits exact physical UI and Forms packages and rejects missing, duplicated, or substituted modules', async () => {
  const root=await mkdtemp(path.join(tmpdir(),'stage1-native-'));roots.push(root);
- for(const [folder,name,count] of [['ui-base-ui','@ui-base/ui',4],['ui-base-forms',nativeFormsName,9]] as const){
+ for(const [folder,name,expectedTags] of [
+  ['ui-base-ui','@ui-base/ui',['uib-card','uib-panel','uib-action-button','uib-heading']],
+  ['ui-base-forms',nativeFormsName,['form','textbox','textarea','email','phone','number','checkbox','display-field','select','date','password','rich-text','field','input-group'].map(n=>'uib-forms-'+n)],
+ ] as const){
   const installed=path.join(root,'node_modules',name);await mkdir(path.dirname(installed),{recursive:true});await cp(path.join(owner,folder),installed,{recursive:true});
   const entry=await nativeUiBaseEntry(root,{enabled:true,version:folder==='ui-base-ui'?'^0.5.2':'^0.1.1',resolution:'platform-only'},name);
-  expect(entry?.components).toHaveLength(count);expect(entry?.resolved).toBe(true);
+  expect(entry?.components?.map(c=>c.tagName).sort()).toEqual([...expectedTags].sort());expect(entry?.resolved).toBe(true);
   const file=path.join(installed,'ui.component.json');const manifest=JSON.parse(await readFile(file,'utf8'));manifest.components.push(manifest.components.find((c:any)=>c.tagName===(folder==='ui-base-ui'?'uib-card':'uib-forms-form')));await writeFile(file,JSON.stringify(manifest));
   await expect(nativeUiBaseEntry(root,undefined,name)).rejects.toThrow('ambiguous');
   manifest.components.pop();
