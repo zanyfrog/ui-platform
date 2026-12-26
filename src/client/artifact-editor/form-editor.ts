@@ -98,6 +98,14 @@ function renderMapping(container: HTMLElement, context: EditorRuntimeContext, sc
   }));
   const choice = state.datasets.find(d => (d.appliedSchema?.dataset.id ?? d.schema?.dataset.id) === metadata.form!.datasetId), schema = choice?.appliedSchema;
   if (!schema) { container.append(el('p', 'Select, apply and connect a Dataset through its existing editor before executable mapping/submission.')); return; }
+  const labelFields = metadata.form!.fields.filter(field => field.type === 'string' && schema.fields.some(item => item.id === field.datasetFieldId && item.key === field.key));
+  const selector = metadata.public?.properties.recordSelectorLabel;
+  container.append(select('Record selector label', typeof selector?.default === 'string' ? selector.default : '', [['', 'No record selector'], ...labelFields.map(field => [field.key, field.label || field.key] as [string, string])], !context.canEdit, value => editForm(context, 'form/record-selector', m => {
+    if (!m.public) throw new Error('Form public contract is unavailable.');
+    m.public.properties.recordSelectorLabel = { type: 'string', enum: ['', ...labelFields.map(field => field.key)], default: value };
+  })));
+  container.append(el('p', 'The edit Form lists readable records from its mapped Dataset. Unsaved edits must be saved or reset before selecting another record.'));
+
   if (schema.fields.some(f => f.key === 'revision') && schema.fields.some(f => f.key === 'patrolId')) container.append(check('Owner-keyed Assignment Form', !!metadata.form!.assignment, !context.canEdit, value => editForm(context, 'form/assignment', (m, doc) => {
     m.form!.assignment = value;
     if (value) {

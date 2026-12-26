@@ -42,7 +42,7 @@ function expressionControl(parent: HTMLElement, label: string, initial?: Express
   return (): Expression => mode.value === 'equals' ? { op: 'eq', args: [input.value, compared.value] } : mode.value === 'path' ? input.value : { literal: mode.value === 'null' ? null : mode.value === 'number' ? Number(input.value) : mode.value === 'boolean' ? input.value === 'true' : input.value };
 }
 export interface AuthoringOptions {
-  metadata: ArtifactMetadata; node?: string; bindingTargets?: string[]; events?: string[]; slots?: string[];
+  metadata: ArtifactMetadata; node?: string; bindingTargets?: string[]; fieldBindingTargets?: string[]; events?: string[]; slots?: string[]; formTargets?: Array<{ id: string; label: string }>;
   change: (edit: (metadata: ArtifactMetadata) => void) => void;
   slot?: { value: string; choices: string[]; change(value: string): void };
   datasets(): Promise<Array<{ name?: string; appliedSchema?: DatasetDefinition }>>;
@@ -76,6 +76,7 @@ export function compositionAuthoring(parent: HTMLElement, options: AuthoringOpti
   }
   if (options.slots?.length) parent.append(el('p', `Declared slots: ${options.slots.join(', ')}. Insert a child and assign its slot.`));
   const binding = el('fieldset'); binding.append(el('legend', 'Instance binding')); binding.dataset.inspectorGroup = 'bindings'; parent.append(binding);
+  datasetFieldBinding(binding, options);
   const targets = options.bindingTargets ?? ['text'];
   const target = choice(binding, 'Binding target', targets.map(v => [v, v]));
   const expr = expressionControl(binding, 'Binding');
@@ -102,11 +103,16 @@ export function compositionAuthoring(parent: HTMLElement, options: AuthoringOpti
   if (!options.events?.length) { events.append(el('p', 'No public event metadata is declared for this Component.')); return; }
   const draft = options.draft ?? {};
   const event = choice(events, 'Action event', options.events.map(v => [v, v]), draft.event); event.onchange = () => { draft.event = event.value; };
-  const kind = choice(events, 'Action kind', [['navigate', 'Navigate'], ['set', 'Set local state'], ['emit', 'Emit public event'], ['query', 'Protected Dataset query'], ['service', 'Existing Dataset service'], ['record-delete', 'Protected single-record delete'], ['workflow', 'Run approved Workflow']], draft.kind);
+  const kind = choice(events, 'Action kind', [['form-submit', 'Submit Form'], ['form-reset', 'Reset Form'], ['navigate', 'Navigate'], ['set', 'Set local state'], ['emit', 'Emit public event'], ['query', 'Protected Dataset query'], ['service', 'Existing Dataset service'], ['record-delete', 'Protected single-record delete'], ['workflow', 'Run approved Workflow']], draft.kind);
   const details = el('div'); events.append(details);
   const render = () => {
     details.replaceChildren();
     const add = (action: () => Action) => button(details, 'Add event action', () => change(m => { const declaration = m.events?.find(item => item.node === node && item.event === event.value); if (declaration) declaration.actions.push(action()); else (m.events ??= []).push({ node, event: event.value, actions: [action()] }); }), error);
+    if (kind.value === 'form-submit' || kind.value === 'form-reset') {
+      const target = choice(details, 'Target Form', (options.formTargets ?? []).map(form => [form.id, form.label]));
+      if (!options.formTargets?.length) details.append(el('p', 'Insert a supported Form on this Page first.'));
+      add(() => { if (!target.value) throw new Error('Choose a Form on this Page.'); return { kind: kind.value as 'form-submit' | 'form-reset', target: target.value }; }); return;
+    }
     if (kind.value === 'workflow') {
       const selected = choice(details, 'Workflow', (draft.workflows ?? []).map(w => [w.id, w.displayName]));
       const record = expressionControl(details, 'Workflow record');
@@ -154,6 +160,43 @@ export function compositionAuthoring(parent: HTMLElement, options: AuthoringOpti
     button(row, `Remove ${declaration.event} action ${index + 1}`, () => change(m => { const item = m.events!.find(item => item.node === node && item.event === declaration.event)!; item.actions.splice(index, 1); if (!item.actions.length) m.events = m.events!.filter(other => other !== item); }), error);
   });
 }
+
+/** Author a normal binding against an existing protected on-load query. */
+function datasetFieldBinding(parent: HTMLElement, options: AuthoringOptions) {
+  const targets = options.fieldBindingTargets ?? [];
+  if (!targets.length || !options.node) return;
+  const group = el('fieldset'); group.append(el('legend', 'Dataset field (read only)')); parent.append(group);
+  group.append(el('p', 'Uses the first record from an existing protected Page query. Configure a query in Data first.'));
+  const queries = (options.metadata.onLoad ?? []).filter((action): action is QueryAction => action.kind === 'service' && action.reference === 'dataset.read' && !!action.resultState && !!queryInput(action)?.datasetId);
+  const query = choice(group, 'Dataset query', queries.map(action => [action.resultState!, action.resultState!]));
+  const target = choice(group, 'Component property', targets.map(value => [value, value]));
+  const existing = (options.metadata.bindings ?? []).find(item => item.node === options.node && targets.includes(item.target) && typeof item.value === 'string' && /^local\.[A-Za-z_][A-Za-z0-9_]*\.rows\.0\.[A-Za-z_][A-Za-z0-9_]*$/.test(item.value));
+  const existingPath = typeof existing?.value === 'string' ? existing.value.split('.') : undefined;
+  if (existing && existingPath && queries.some(item => item.resultState === existingPath[1])) {
+    query.value = existingPath[1]!;
+    target.value = existing.target;
+    group.append(el('p', `Currently bound: ${existing.target} to ${existingPath[1]}.${existingPath[4]}. Remove it below or choose another field.`));
+  }
+  const fieldArea = el('div'); group.append(fieldArea);
+  let field: HTMLSelectElement;
+  const drawFields = () => {
+    fieldArea.replaceChildren();
+    const action = queries.find(item => item.resultState === query.value);
+    const schema = options.draft?.datasets?.find(item => item.appliedSchema?.dataset.id === (action && queryInput(action)?.datasetId))?.appliedSchema;
+    const fields = schema?.fields.filter(item => ['string', 'text', 'id'].includes(item.type) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(item.key) && !['constructor', 'prototype', '__proto__'].includes(item.key)) ?? [];
+    field = choice(fieldArea, 'Dataset field', fields.map(item => [item.key, item.key]));
+    if (existingPath && query.value === existingPath[1] && fields.some(item => item.key === existingPath[4])) field.value = existingPath[4]!;
+    if (!schema) fieldArea.append(el('p', 'Load authorized Datasets to choose a field.'));
+    else if (!fields.length) fieldArea.append(el('p', 'No supported text fields are available.'));
+  };
+  query.onchange = drawFields; drawFields();
+  button(group, 'Load authorized Datasets', async () => { (options.draft ??= {}).datasets = (await options.datasets()).filter(item => item.appliedSchema); drawFields(); }, options.error);
+  button(group, 'Bind Dataset field', () => {
+    if (!queries.some(item => item.resultState === query.value) || !targets.includes(target.value) || !field.value || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(query.value)) throw new Error('Choose an existing protected query, supported property and Dataset field.');
+    const selected = field.value, node = options.node!;
+    options.change(metadata => { metadata.bindings = [...(metadata.bindings ?? []).filter(item => !(item.node === node && item.target === target.value)), { node, target: target.value, value: `local.${query.value}.rows.0.${selected}` }]; });
+  }, options.error);
+}
 function stateControls(group: HTMLElement, options: AuthoringOptions, selected?: string) {
   const {metadata,change,error}=options;
   for (const [key, value] of Object.entries(metadata.state ?? {})) if (selected === undefined || selected === key)
@@ -162,7 +205,7 @@ function stateControls(group: HTMLElement, options: AuthoringOptions, selected?:
   const state = textControl(group, 'New local state');
   const stateType = choice(group, 'New local state type', ['result', 'string', 'number', 'boolean', 'object', 'array'].map(value => [value, value]));
   button(group, 'Declare local state', () => {
-    if (!/^[A-Za-z][\\w]*$/.test(state.value) || ['constructor', 'prototype', '__proto__'].includes(state.value) || Object.hasOwn(metadata.state ?? {}, state.value)) throw new Error('Choose a new local state name.');
+    if (!/^[A-Za-z][\w]*$/.test(state.value) || ['constructor', 'prototype', '__proto__'].includes(state.value) || Object.hasOwn(metadata.state ?? {}, state.value)) throw new Error('Choose a new local state name.');
     change(m => { (m.state ??= {})[state.value] = stateType.value === 'object' ? {} : stateType.value === 'array' ? [] : stateType.value === 'number' ? 0 : stateType.value === 'boolean' ? false : stateType.value === 'string' ? '' : null; });
   }, error);
 }

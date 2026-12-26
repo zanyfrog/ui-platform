@@ -1,7 +1,7 @@
 import '@ui-base/forms/rich-text';
 import { sanitizeInlineRichTextHtml } from '@ui-base/forms/rich-text';
 import '@ui-base/forms/textbox';
-import { createCanvasAdmission, canvasPageMatches } from './canvas-admission.js';
+import { canvasDevelopmentEnabled, createCanvasAdmission, canvasPageMatches } from './canvas-admission.js';
 import { placeManagedNode } from './placement.js';
 import { createAuthoringCanvas, type AuthoringSnapshot } from './authoring-canvas.js';
 import { WorkingCopySelection } from './working-copy-selection.js';
@@ -226,9 +226,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
   }
   let organized: ReturnType<typeof mountPageEditingLayout> | undefined;
   const canvasLocation = target.ownerDocument.location;
-  const canvasEnabled = import.meta.env.DEV && appKey === 'synthetic-north' &&
-    ['56449','56479','56489','56499','56509'].includes(canvasLocation?.port ?? '') && ['localhost','127.0.0.1'].includes(canvasLocation.hostname) &&
-    new URLSearchParams(canvasLocation.search).get('canvasV2') === '1';
+  const canvasEnabled = canvasDevelopmentEnabled(import.meta.env.DEV, appKey, canvasLocation);
   let canvas: ReturnType<typeof createAuthoringCanvas> | undefined;
   const canvasAdmission = canvasEnabled && options.verifyCanvasAuthority
     ? createCanvasAdmission(options.verifyCanvasAuthority,()=>canvas?.refresh()) : undefined;
@@ -252,6 +250,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     if (!metadata || metadata.artifactId !== artifactId || metadata.kind !== 'page') return;
     return { key:JSON.stringify([authority, artifactId, copy.lifecycle.generation]), source:files.source,
       metadata:files.metadata, css:files.css, artifactId, partial:!!metadata.shellId,
+      forms: workspace.components.filter(bundle => bundle.metadata?.kind === 'component' && bundle.metadata.form && !bundle.diagnostics.some(issue => issue.severity === 'error')).map(bundle => ({ metadata: bundle.metadata!, source: bundle.files.source })),
       components: workspace.packages.filter(pkg => !pkg.activationIssues?.length).map(pkg => ({
         id:pkg.id, name:pkg.name ?? pkg.tagName, tagName:pkg.tagName,
         definition:pkg.definition, presentation:pkg.presentation,
@@ -808,7 +807,9 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
         const editingCopy = copy, editingNode = selection.nodeId;
         control.addEventListener('uib-forms-textbox-change', safe(() => {
           if (copy !== editingCopy || selection.nodeId !== editingNode) throw new Error('Reselect the component before editing.');
-          writeSetting(key, control.value); find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed();
+          writeSetting(key, control.value); find<HTMLTextAreaElement>('[data-source]').value = files[role];
+          const changesVisibleControls = Object.values(pkg?.definition?.builder.settings ?? {}).some(item => item.visibleWhen?.setting === key);
+          changed(`setting:${editingNode}:${key}`, !changesVisibleControls);
         })); inspector.append(control);
         const attribute = packageSetting?.binding?.kind === 'attribute' ? packageSetting.binding.name : pkg && !pkg.definition && /^[a-z][a-z0-9-]*$/.test(key) ? key : undefined;
         if (contract.default !== undefined || (attribute && !contract.required)) {
@@ -945,6 +946,8 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
       metadata: workingMetadata(), node: selection.nodeId, change: changeMetadata, slots,
       draft: actionDrafts.get(selection.nodeId) ?? (() => { const draft = {}; actionDrafts.set(selection.nodeId, draft); return draft; })(), refresh: () => { if (active && !disposed) renderInspector(); },
       bindingTargets: component ? Object.keys(contracts).map(key => `property:${key}`) : pkg?.definition ? Object.keys(contracts).filter(key => contracts[key] && pkg.definition!.builder.settings[key].binding?.kind !== 'event').map(key => `setting:${key}`) : pkg ? [...new Set([...(pkg.attributes ?? []), ...Object.keys(contracts)])].map(key => `attribute:${key}`) : ['text', 'attribute:href', 'attribute:aria-label', 'property:disabled'],
+      fieldBindingTargets: component ? Object.keys(contracts).filter(key => contracts[key]?.type === 'string').map(key => `property:${key}`) : pkg?.definition ? Object.keys(contracts).filter(key => contracts[key]?.type === 'string' && pkg.definition!.builder.settings[key].binding?.kind !== 'event').map(key => `setting:${key}`) : pkg ? [] : ['text', 'attribute:aria-label'],
+      formTargets: parsed.nodes.filter(item => item.id && workspace.components.some(bundle => bundle.metadata?.form && bundle.metadata.componentId === item.attributes['data-uip-component'])).map(item => ({ id: item.id!, label: structureLabel(item) + ' (' + item.id + ')' })),
       events: component ? Object.keys(component.metadata!.public?.events ?? {}) : pkg ? Object.keys(pkg.definition?.runtime.events ?? {}).concat(pkg.events ?? []) : ['click', 'change', 'input', 'submit'],
       ...(parentSlots && slotChild.id ? { slot: { value: slotChild.attributes.slot || (parentPackage ? 'default' : ''), choices: parentSlots, change: value => { files.source = setNodeAttribute(files.source, slotChild.id!, 'slot', parentPackage && value === 'default' ? '' : value); changed(); } } } : {}),
       workflows: async () => (await request<import('../../shared/automation-service-contract.js').AutomationAuthoringCatalog>(`${base}/automation-catalog`)).workflows, datasets: () => request(`${base}/datasets/discovery`), error: cause => status(String(cause)),
@@ -1265,8 +1268,8 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     try {
       const next = await request<Workspace>(`${base}/visual-artifacts`);
       if (disposed || options.initial && !active) return;
-      const dependenciesChanged = JSON.stringify([workspace.shells, workspace.components].flat().map(bundle => bundle?.hash)) !== JSON.stringify([next.shells, next.components].flat().map(bundle => bundle?.hash));
-      if (dependenciesChanged || JSON.stringify(workspace.packages) !== JSON.stringify(next.packages) || list(selectedKind).find(bundle => bundle.locator === selected?.locator)?.hash !== (selectedKind === 'page' ? next.pages : selectedKind === 'shell' ? next.shells : next.components).find(bundle => bundle.locator === selected?.locator)?.hash) invalidateCard('SOURCE_CHANGED');
+      const dependenciesChanged = JSON.stringify([workspace.shells, workspace.components].flat().map(bundle => bundle?.hash)) !== JSON.stringify([next.shells, next.components].flat().map(bundle => bundle?.hash)) || JSON.stringify(workspace.packages) !== JSON.stringify(next.packages);
+      if (dependenciesChanged || list(selectedKind).find(bundle => bundle.locator === selected?.locator)?.hash !== (selectedKind === 'page' ? next.pages : selectedKind === 'shell' ? next.shells : next.components).find(bundle => bundle.locator === selected?.locator)?.hash) invalidateCard('SOURCE_CHANGED');
       workspace = structuredClone(next); renderList();
       if (selected) {
         const disk = list(selectedKind).find(b => b.locator === selected!.locator);
@@ -1274,7 +1277,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
           if (dirty()) { copy?.lifecycle.conflict(); changed(); }
           else if (disk) { open(disk, selectedKind); status('Reloaded external source changes'); }
           else { conflict = true; status('Artifact was removed externally. Download recovery before changing selection.'); }
-        } else if (!dirty() && !conflict && selected.metadata?.shellId && (dependenciesChanged || event)) { renderStructure(); paintPreview(); }
+        } else if (!dirty() && !conflict && selected.metadata?.shellId && dependenciesChanged) { renderStructure(); paintPreview(); }
       }
     } catch (error) {
       const failure=error as {status?:number};

@@ -19,13 +19,18 @@ function selectionControl(host: HTMLElement, editor: TextControl) {
     typeof api.selectionEnd === 'number' ? api : editor;
 }
 
-export function attachFormRuntime(metadata: ArtifactMetadata, root: ShadowRoot, state: Record<string, unknown>, options: FormRuntimeOptions, inputs: () => Record<string, unknown>, render: () => void, emit: (name: string, payload: Record<string, unknown>) => void) {
+export function attachFormRuntime(metadata: ArtifactMetadata, root: ShadowRoot, state: Record<string, unknown>, options: FormRuntimeOptions, readInputs: () => Record<string, unknown>, render: () => void, emit: (name: string, payload: Record<string, unknown>) => void) {
   const form = metadata.form!;
   const lookups = new Map<string, { key: string; items?: LookupOption[]; error?: string }>();
   let original: Record<string, unknown> = {}, identity = '', generation = 0, disposed = false, loading = false;
   let assignmentOperation: 'create' | 'edit' | undefined;
+  let activeInputs: Record<string, unknown> | undefined;
+  let selectedByUser: string | undefined;
+  let recordChoices: { key: string; items?: LookupOption[]; error?: string } | undefined;
+  const inputs = () => activeInputs ?? readInputs();
+  const pendingSwitchMessage = 'Save or reset your changes before selecting another record.';
   const operation = () => form.assignment && assignmentOperation ? assignmentOperation : String(inputs().operation ?? 'create');
-  const fields = (): FormField[] => form.fields.map(field => { const effective = effectiveField(field, resolveMode(metadata, inputs().mode), operation(), Boolean(inputs().readOnly || inputs().disabled || state.submitting || loading), options.fieldAuthorization?.[form.datasetId]?.[field.key]); if (field.calculation) effective.editable = false; return effective; });
+  const fields = (): FormField[] => form.fields.map(field => { const effective = effectiveField(field, resolveMode(metadata, inputs().mode), operation(), Boolean(inputs().readOnly || inputs().disabled || state.submitting || loading || (operation() === 'edit' && inputs().recordSelectorLabel && !inputs().recordId)), options.fieldAuthorization?.[form.datasetId]?.[field.key]); if (field.calculation) effective.editable = false; return effective; });
   const values = () => state.values as Record<string, unknown>;
   const notify = (name: string, result: Record<string, unknown>) => { if (metadata.public?.events[name]) emit(name, { result }); };
   const service = (name: string, input: unknown) => {
@@ -34,16 +39,29 @@ export function attachFormRuntime(metadata: ArtifactMetadata, root: ShadowRoot, 
     return adapter(input);
   };
   function initialize() {
-    const next = JSON.stringify([inputs().operation ?? 'create', inputs().recordId, inputs().initialRecord]);
-    if (next === identity) return;
+    const requested = { ...readInputs() };
+    if (selectedByUser !== undefined && requested.recordSelectorLabel) requested.recordId = selectedByUser || undefined;
+    const next = JSON.stringify([requested.operation ?? 'create', requested.recordId, requested.initialRecord]);
+    if (next === identity) {
+      activeInputs = requested;
+      return;
+    }
+    if (identity && (state.dirty || state.submitting || (state.commitOutcome === 'unknown' || state.commitOutcome === 'committed' && !state.submitted))) {
+      // Keep the original record identity for reads and writes until the pending
+      // edit is saved or reset. A selection change never silently loses data.
+      if (activeInputs) activeInputs = { ...requested, operation: activeInputs.operation, recordId: activeInputs.recordId, initialRecord: activeInputs.initialRecord };
+      if (!state.submitError || state.submitError === pendingSwitchMessage) state.submitError = pendingSwitchMessage;
+      return;
+    }
+    activeInputs = structuredClone(requested);
     identity = next; assignmentOperation = undefined; const current = ++generation;
     original = structuredClone((inputs().initialRecord ?? {}) as Record<string, unknown>);
     state.values = Object.fromEntries(fields().filter(f => f.default !== undefined).map(f => [f.key, structuredClone(f.default)]));
     for (const field of form.fields) if (field.type === 'boolean' && !Object.hasOwn(values(), field.key)) values()[field.key] = false;
-    Object.assign(values(), original); state.dirty = false; state.submitting = false; state.submitted = false; state.submitError = null; state.validation = {}; state.savedRecord = null;
+    Object.assign(values(), original); state.dirty = false; state.submitting = false; state.submitted = false; state.commitOutcome = undefined; state.submitError = null; state.validation = {}; state.savedRecord = null;
     state.conversionErrors = {}; state.rawJsonValues = {};
     loading = false;
-    if (operation() === 'edit' && inputs().initialRecord === undefined && inputs().recordId !== undefined) {
+    if (operation() === 'edit' && inputs().initialRecord === undefined && typeof inputs().recordId === 'string' && inputs().recordId !== '') {
       loading = true;
       void Promise.resolve().then(() => service(form.submit.readService, { datasetId: form.datasetId, where: { field: form.primaryKey, op: 'eq', value: inputs().recordId } })).then(result => {
         if (disposed || current !== generation) return;
@@ -55,6 +73,40 @@ export function attachFormRuntime(metadata: ArtifactMetadata, root: ShadowRoot, 
   }
   function paint() {
     initialize();
+    const formControl = root.querySelector<HTMLElement>(`[data-uip-node="${form.node}"]`);
+    // Reuse the protected Form lookup adapter. Only a readable string field of
+    // this Form's Dataset may label choices; no authority is stored in metadata.
+    const labelField = typeof inputs().recordSelectorLabel === 'string' ? inputs().recordSelectorLabel as string : '';
+    if (formControl && operation() === 'edit' && labelField) {
+      const field = form.fields.find(item => item.key === labelField && item.type === 'string');
+      const authorized = field && options.fieldAuthorization?.[form.datasetId]?.[field.key]?.read !== false;
+      const key = JSON.stringify([form.datasetId, labelField]);
+      if (authorized && recordChoices?.key !== key) {
+        const entry: { key: string; items?: LookupOption[]; error?: string } = { key }; recordChoices = entry;
+        void formLookupOptions({ datasetId: form.datasetId, labelField, identityField: form.primaryKey, emptyLabel: 'Select a record' }, undefined, async query => await service(form.submit.readService, query))
+          .then(items => { entry.items = items; }).catch(() => { entry.error = 'Records are unavailable. Check Dataset access and field configuration.'; })
+          .finally(() => { if (!disposed && recordChoices === entry) render(); });
+      }
+      const select = document.createElement('uib-forms-select') as HTMLElement & { value: string };
+      select.dataset.uipRecordSelector = ''; select.setAttribute('label', 'Select record');
+      const choices = authorized && recordChoices?.key === key ? recordChoices : undefined;
+      select.setAttribute('option-items', JSON.stringify(choices?.items ?? []));
+      select.setAttribute('value', String(inputs().recordId ?? ''));
+      if (!choices?.items || loading || state.submitting || inputs().disabled || state.commitOutcome === 'unknown') select.setAttribute('disabled', '');
+      if (!authorized || choices?.error) state.submitError = choices?.error ?? 'Choose a readable text field for the record selector.';
+      select.addEventListener('uib-forms-select-change', () => {
+        const next = select.value;
+        if (state.dirty || state.submitting || state.commitOutcome === 'unknown' || state.commitOutcome === 'committed' && !state.submitted) {
+          select.setAttribute('value', String(inputs().recordId ?? ''));
+          state.submitError = pendingSwitchMessage; render(); return;
+        }
+        if (!choices?.items?.some(item => item.value === next && !item.disabled)) return;
+        selectedByUser = next; render();
+      });
+      root.querySelector('[data-uip-record-selector]')?.remove(); formControl.before(select);
+    }
+    const blocked = state.commitOutcome === 'unknown' || state.commitOutcome === 'committed' && !state.submitted || operation() === 'create' && state.submitted;
+    formControl?.toggleAttribute('disabled', Boolean(state.submitting || loading || inputs().disabled || inputs().readOnly || blocked || (operation() === 'edit' && labelField && !inputs().recordId)));
     for (const field of fields()) {
       const control = root.querySelector<HTMLElement>(`[data-uip-node="${field.node}"]`);
       if (!control) continue;
@@ -89,7 +141,24 @@ export function attachFormRuntime(metadata: ArtifactMetadata, root: ShadowRoot, 
       if (error) error.textContent = String((state.validation as Record<string, unknown>)?.[field.id] ?? '');
     }
     const error = root.querySelector('[data-uip-node="submit-error"]'); if (error) error.textContent = String(state.submitError ?? '');
-    const saved = root.querySelector('[data-uip-node="saved-result"]'); if (saved) saved.textContent = state.savedRecord ? JSON.stringify(state.savedRecord, null, 2) : '';
+    const saved = root.querySelector('[data-uip-node="saved-result"]'); if (saved) saved.textContent = state.savedRecord ? 'Saved successfully.' : '';
+    root.querySelector('[data-uip-form-reset]')?.remove();
+    if (formControl) {
+      const reset = document.createElement('uib-action-button');
+      reset.dataset.uipFormReset = '';
+      reset.setAttribute('label', operation() === 'edit' ? 'Reset changes' : state.submitted ? 'Create another' : 'Reset');
+      if (loading || state.submitting || state.commitOutcome === 'unknown' || state.commitOutcome === 'committed' && !state.submitted) reset.setAttribute('disabled', '');
+      reset.addEventListener('click', () => {
+        if (loading || state.submitting || state.commitOutcome === 'unknown' || state.commitOutcome === 'committed' && !state.submitted) return;
+        state.commitOutcome = undefined;
+        if (operation() === 'edit') {
+          state.values = structuredClone(original); state.dirty = false; state.submitted = false; state.submitError = null;
+          state.validation = {}; state.savedRecord = null; state.conversionErrors = {}; state.rawJsonValues = {};
+        } else { identity = ''; initialize(); }
+        render();
+      });
+      formControl.after(reset);
+    }
   }
   function captureFocus() {
     const control = root.activeElement;
@@ -148,13 +217,30 @@ export function attachFormRuntime(metadata: ArtifactMetadata, root: ShadowRoot, 
     delete (state.conversionErrors as Record<string, string>)[field.id]; delete (state.rawJsonValues as Record<string, string>)[field.id];
     if (!changed) return;
     state.dirty = true;
+    if (operation() === 'edit' && state.submitted) {
+      state.submitted = false; state.commitOutcome = undefined; state.savedRecord = null;
+      const saved = root.querySelector('[data-uip-node="saved-result"]'); if (saved) saved.textContent = '';
+    }
+    // An ordinary field edit does not change the Form structure. Keep the
+    // existing control (and its focus and selection) unless declarative
+    // expressions require a wider update.
+    if (!formCalculations(metadata).length && !metadata.bindings?.length && !metadata.conditions?.length && !metadata.repeaters?.length && !form.fields.some(item => item.lookup)) {
+      const error = root.querySelector(`[data-uip-field-error="${field.id}"]`);
+      if (error) error.textContent = '';
+      if (state.submitError === 'Error: Correct the validation errors before submitting.' && !Object.keys(state.validation as object).length) {
+        state.submitError = null;
+        const feedback = root.querySelector('[data-uip-node="submit-error"]');
+        if (feedback) feedback.textContent = '';
+      }
+      return;
+    }
     if (field.type === 'boolean') { setTimeout(() => { if (!disposed) render(); }, 0); return; }
     render();
   };
   const submit = async (event: Event) => {
     if (!(event.target instanceof HTMLElement) || event.target.dataset.uipNode !== form.node) return;
     event.stopPropagation();
-    if (state.submitting || loading || inputs().disabled || inputs().readOnly) return;
+    if (state.submitting || loading || inputs().disabled || inputs().readOnly || (operation() === 'edit' && inputs().recordSelectorLabel && !inputs().recordId) || state.commitOutcome === 'unknown' || state.commitOutcome === 'committed' && !state.submitted || operation() === 'create' && state.submitted) return;
     const current = generation;
     try {
       if (!form.datasetId) throw new Error('Map a connected Dataset before submitting.');

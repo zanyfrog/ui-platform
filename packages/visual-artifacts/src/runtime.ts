@@ -33,7 +33,7 @@ export interface RuntimeOptions extends FormRuntimeOptions {
   /** Explicit saved Page paths admitted by the owning pathname host. */
   pageRoutes?: string[];
 }
-export interface ArtifactInstance { host: HTMLElement; root: ShadowRoot; state: Record<string, unknown>; update: (inputs: Record<string, unknown>) => void; destroy: () => void }
+export interface ArtifactInstance { host: HTMLElement; root: ShadowRoot; state: Record<string, unknown>; update: (inputs: Record<string, unknown>) => void; destroy: () => void; formAction?: (kind: 'form-submit' | 'form-reset') => void }
 
 export async function loadRuntimePackages(packages: PackageComponent[]): Promise<void> {
   for (const pkg of packages) if (pkg.moduleUrl) await import(/* @vite-ignore */ pkg.moduleUrl);
@@ -154,7 +154,12 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
     try {
       for (const item of items) {
         if (disposed) return;
-        if (item.kind === 'set') { if (!Object.hasOwn(state, item.state)) throw new Error(`Unknown local state: ${item.state}.`); requestGenerations.set(item.state, (requestGenerations.get(item.state) ?? 0) + 1); state[item.state] = evaluate(item.value, current); }
+        if (item.kind === 'form-submit' || item.kind === 'form-reset') {
+          const candidates = [...nested.values()].filter(instance => instance.host.dataset.uipNode === item.target && instance.formAction);
+          if (candidates.length !== 1) throw new Error('The target Form is unavailable or ambiguous.');
+          candidates[0].formAction!(item.kind);
+        }
+        else if (item.kind === 'set') { if (!Object.hasOwn(state, item.state)) throw new Error(`Unknown local state: ${item.state}.`); requestGenerations.set(item.state, (requestGenerations.get(item.state) ?? 0) + 1); state[item.state] = evaluate(item.value, current); }
         else if (item.kind === 'emit') emit(item.event, Object.fromEntries(Object.entries(item.payload ?? {}).map(([key, value]) => [key, evaluate(value, current)])));
         else if (item.kind === 'navigate') { if (!options.navigate) throw new Error('No navigation adapter.'); options.navigate(String(evaluate(item.to, current))); }
         else if (item.kind === 'service') {
@@ -182,6 +187,7 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
             const code = cause && typeof cause === 'object' && 'code' in cause ? String(cause.code) : '';
             const denied = ['APPLICATION_DATA_REQUEST_DENIED', 'APPLICATION_DATA_UNAUTHENTICATED'].includes(code);
             state[target] = { loading: false, empty: false, error: !denied, denied, rows: [], message: cause instanceof Error ? cause.message : String(cause) };
+            actionError = denied ? 'Dataset access was denied. Check your sign-in and Dataset permissions.' : 'The Dataset could not be loaded. Check its connection and try again.';
             repaint(); return;
           }
         }
@@ -265,7 +271,10 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
       const publicInputs = { ...settings };
       for (const binding of bindings) {
         const value = evaluate(binding.value, current), [kind, name] = binding.target.split(':');
-        if (kind === 'setting') settings[name] = value;
+        // An empty or unavailable record has no setting value. Omitting it lets
+        // the component's declared default apply and keeps undefined out of
+        // the JSON-only component rendering contract.
+        if (kind === 'setting') { if (value == null) delete settings[name]; else settings[name] = value; }
         else if (kind === 'property') { publicInputs[name] = value; (element as unknown as Record<string, unknown>)[name] = value; }
         else if (kind === 'text') element.textContent = String(value ?? '');
         else if (kind === 'attribute') { if (typeof value === 'boolean') element.toggleAttribute(name, value); else if (value == null) element.removeAttribute(name); else element.setAttribute(name, String(value)); }
@@ -284,7 +293,7 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
         let instance = nested.get(key);
         if (!instance) { instance = mountVisualArtifact(options.regions![regionId], { ...options, inputs: options.regionInputs, regionInputs: undefined, regions: undefined, sharedScope: options.regionScope, regionScope: undefined }); nested.set(key, instance); }
         element.replaceChildren(instance.host);
-      } else for (const child of [...element.children]) child.replaceWith(...process(child, current, prefix));
+      } else for (const child of [...element.children]) { const projected = process(child, current, prefix); if (projected.length !== 1 || projected[0] !== child) child.replaceWith(...projected); }
       if (element.localName === 'uip-slot') { const slot = document.createElement('slot'); slot.name = element.getAttribute('name') ?? ''; if (element.hasAttribute('slot')) slot.slot = element.getAttribute('slot')!; slot.append(...element.childNodes); return [slot]; }
       const componentId = element.getAttribute('data-uip-component');
       let output = element as HTMLElement;
@@ -344,7 +353,7 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
       return [output];
     };
     const fragment = template.content.cloneNode(true) as DocumentFragment;
-    for (const child of [...fragment.children]) child.replaceWith(...process(child, scope(), 'root'));
+    for (const child of [...fragment.children]) { const projected = process(child, scope(), 'root'); if (projected.length !== 1 || projected[0] !== child) child.replaceWith(...projected); }
     const style = document.createElement('style');
     const css = `:host{display:block}.uip-layout-item{box-sizing:border-box;min-width:0}img{max-width:100%;height:auto}\n${options.presentationCss ?? ''}\n${artifact.css}\n${layoutCss(m.layout)}`;
     style.textContent = options.assetUrl ? css.replace(/url\(\s*(['"]?)((?:\.\.\/|\.\/)*assets\/[^)'"\s]+)\1\s*\)/g, (_, _quote, relative: string) => `url("${options.assetUrl!(relative.replace(/^(?:\.\.\/)+|^\.\//, ''))}")`) : css;
@@ -369,7 +378,10 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
     if (service) void Promise.resolve(service(undefined)).then(value => { if (!disposed) { data[name] = value; repaint(); } }).catch(report);
   }
   if (initialize && m.onLoad?.length) void actions(m.onLoad, scope());
-  return { host, root, state, update(next) { inputs = validateInputs(next); render(); }, destroy() { disposed = true; releaseFragmentFocus?.(); view.cancelAnimationFrame(fragmentFrame); root.removeEventListener('click', fragmentClick); view.removeEventListener('hashchange', scheduleFragment); view.removeEventListener('popstate', scheduleFragment); options.sharedScope?.subscribers.delete(render); formRuntime?.destroy(); nested.forEach(instance => instance.destroy()); nested.clear(); for (const [element, bindings] of boundEvents) for (const binding of bindings) element.removeEventListener(binding.name, binding.listener); boundEvents.clear(); host.remove(); } };
+  return { host, root, state, ...(m.form ? { formAction(kind: 'form-submit' | 'form-reset') {
+    if (kind === 'form-submit') { const target = root.querySelector<HTMLElement>(`[data-uip-node="${m.form!.node}"]`); const submit = target?.shadowRoot?.querySelector<HTMLElement>('[part="submit"]'); if (!submit || target?.hasAttribute('disabled')) throw new Error('The Form cannot be submitted now.'); submit.click(); }
+    else { const reset = root.querySelector<HTMLElement>('[data-uip-form-reset]'); if (!reset || reset.hasAttribute('disabled')) throw new Error('The Form cannot be reset now.'); reset.click(); }
+  }} : {}), update(next) { inputs = validateInputs(next); render(); }, destroy() { disposed = true; releaseFragmentFocus?.(); view.cancelAnimationFrame(fragmentFrame); root.removeEventListener('click', fragmentClick); view.removeEventListener('hashchange', scheduleFragment); view.removeEventListener('popstate', scheduleFragment); options.sharedScope?.subscribers.delete(render); formRuntime?.destroy(); nested.forEach(instance => instance.destroy()); nested.clear(); for (const [element, bindings] of boundEvents) for (const binding of bindings) element.removeEventListener(binding.name, binding.listener); boundEvents.clear(); host.remove(); } };
 }
 
 const pageDefinitions = new Map<string, { artifact: RuntimeArtifact; options: RuntimeOptions }>();

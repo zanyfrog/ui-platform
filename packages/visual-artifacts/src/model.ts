@@ -12,6 +12,7 @@ export interface PublicInterface {
 export type Expression = import('@ui-platform/dataset-operations/expression').PresentationExpression;
 export interface Binding { node: string; target: string; value: Expression }
 export type Action =
+  | { kind: 'form-submit' | 'form-reset'; target: string }
   | { kind: 'set'; state: string; value: Expression }
   | { kind: 'emit'; event: string; payload?: Record<string, Expression> }
   | { kind: 'navigate'; to: Expression }

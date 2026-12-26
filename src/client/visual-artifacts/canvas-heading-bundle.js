@@ -1564,6 +1564,7 @@ uib-label{display:inline-flex;max-width:100%;font-family:var(--uib-font-family-s
       this._value = "";
       this._initialized = false;
       this._reflecting = false;
+      this._validationOwned = false;
       this._internals = null;
       this._submitForm = null;
       this._handleNativeSubmit = () => this.saveRecentValue();
@@ -1586,6 +1587,7 @@ uib-label{display:inline-flex;max-width:100%;font-family:var(--uib-font-family-s
     }
     attributeChangedCallback(name, oldValue, newValue) {
       if (oldValue === newValue || this._reflecting) return;
+      if (name === "invalid") this._validationOwned = false;
       if (name === "value") this._value = newValue || "";
       if (this.isConnected) {
         this._updateFormValue();
@@ -1695,6 +1697,7 @@ uib-label{display:inline-flex;max-width:100%;font-family:var(--uib-font-family-s
     checkValidity() {
       const result = this._validation();
       this.invalid = !result.valid;
+      this._validationOwned = true;
       if (!result.valid) this._emitCommonControlEvent("invalid", null, { validation: result });
       return result.valid;
     }
@@ -1747,6 +1750,30 @@ uib-label{display:inline-flex;max-width:100%;font-family:var(--uib-font-family-s
       const oldValue = this.value;
       this._value = event.currentTarget.value;
       this._updateFormValue();
+      const validation = this._validation();
+      if (this._validationOwned && validation.valid && this.invalid) {
+        this._reflecting = true;
+        this.invalid = false;
+        this._reflecting = false;
+      }
+      const show = this.invalid || !validation.valid;
+      const message = this.error || validation.message;
+      let error = this.shadowRoot?.querySelector(".uib-field__error");
+      if (show && message) {
+        if (!error) {
+          error = document.createElement("div");
+          error.id = `${this.componentId}-error`;
+          error.className = "uib-field__error";
+          error.setAttribute("part", "error");
+          this.shadowRoot?.querySelector(".uib-field")?.append(error);
+        }
+        error.textContent = message;
+      } else error?.remove();
+      const control = event.currentTarget;
+      const describedBy = this.describedBy(this.help ? `${this.componentId}-help` : "", show && message ? `${this.componentId}-error` : "");
+      if (describedBy) control.setAttribute("aria-describedby", describedBy);
+      else control.removeAttribute("aria-describedby");
+      control.setAttribute("aria-invalid", String(Boolean(show)));
       this.emitMtEvent("input", { name: this.name, oldValue, newValue: this.value });
     }
     _handleChange(event) {

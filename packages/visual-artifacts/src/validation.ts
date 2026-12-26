@@ -137,7 +137,12 @@ export function validateArtifact(artifact: RuntimeArtifact, components: RuntimeA
     for (const condition of m.conditions ?? []) { requireNode(condition.node); expression(condition.when); if (typeof condition.when !== 'string' && 'version' in condition.when && expressionType(condition.when, new Map(formExpressionFields(m).map(f => [f.fieldId, f.type]))) !== 'boolean') error('Versioned conditions must return Boolean values.', condition.node); }
     for (const repeater of m.repeaters ?? []) { requireNode(repeater.node); expression(repeater.collection); if (!/^[A-Za-z]\w*$/.test(repeater.item) || ['public', 'local', 'route', 'context', 'event', ...Object.keys(m.sources ?? {})].includes(repeater.item)) error('Repeater alias conflicts with a named source.'); }
     const action = (item: import('./model.js').Action) => {
-      if (item.kind === 'set') { if (!Object.hasOwn(m.state ?? {}, item.state)) error(`Unknown local state: ${item.state}.`); expression(item.value); }
+      if (item.kind === 'form-submit' || item.kind === 'form-reset') {
+        const target = typeof item.target === 'string' ? requireNode(item.target) : undefined;
+        const form = components.find(c => c.metadata.componentId === target?.attributes['data-uip-component']);
+        if (!form?.metadata.form || Object.keys(item).some(key => !['kind','target'].includes(key))) error('Form action requires a managed Form target.');
+      }
+      else if (item.kind === 'set') { if (!Object.hasOwn(m.state ?? {}, item.state)) error(`Unknown local state: ${item.state}.`); expression(item.value); }
       else if (item.kind === 'emit') {
         const contract = m.public?.events[item.event];
         if (!contract) error(`Undeclared public event: ${item.event}.`);
@@ -171,7 +176,7 @@ export function validateArtifact(artifact: RuntimeArtifact, components: RuntimeA
       if (nested && !nested.metadata.public?.events[event.event]) error(`Undeclared nested public event: ${event.event}.`, event.node);
       event.actions.forEach(action);
     }
-    m.onLoad?.forEach(action);
+    m.onLoad?.forEach(item => { if (item.kind === 'form-submit' || item.kind === 'form-reset') error('Form actions require an explicit event.'); else action(item); });
     for (const [name, source] of Object.entries(m.sources ?? {})) if (source.kind === 'service' && !services.includes(source.reference ?? '')) warning(`Named source ${name} is supported but has no executable adapter: ${source.reference}.`);
     for (const id of Object.keys(m.layout ?? {})) if (!isWrapper(requireNode(id))) error('Declarative layout requires a Builder wrapper.', id);
     const workflowIds = [...(m.onLoad ?? []), ...(m.events ?? []).flatMap(event => event.actions)].flatMap(action => action.kind === 'workflow' ? [action.workflowId] : []);

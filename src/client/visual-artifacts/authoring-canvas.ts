@@ -14,6 +14,7 @@ export interface AuthoringSnapshot {
   readonly artifactId: string;
   readonly partial: boolean;
   readonly components?: ReadonlyArray<PackageComponent>;
+  readonly forms?: ReadonlyArray<{ metadata: ArtifactMetadata; source: string }>;
 }
 
 const staticTags = new Set([
@@ -78,6 +79,49 @@ export function projectAuthoringPage(document: Document, snapshot: AuthoringSnap
     output.textContent = label;
     return output;
   };
+  // Reconstruct only the public, inert visual structure of authorized Form artifacts.
+  // No authored scripts, styles, service adapters, values or event handlers enter the frame.
+  function projectForm(id: string | null): HTMLElement | undefined {
+    const forms = snapshot.forms?.filter(item => item.metadata.kind === 'component' && item.metadata.componentId === id && item.metadata.capabilities?.includes('form') && item.metadata.form) ?? [];
+    if (forms.length !== 1 || forms[0].source.length > 256 * 1024) return;
+    const { metadata: formMetadata, source: formSource } = forms[0];
+    const form = formMetadata.form!;
+    if (!Array.isArray(form.fields) || form.fields.length > 100) return;
+    const template = inert.createElement('template'); template.innerHTML = formSource;
+    const candidates = [...template.content.querySelectorAll('[data-uip-node]')].filter(el => el.getAttribute('data-uip-node') === form.node && el.localName === 'uib-forms-form');
+    if (candidates.length !== 1) return;
+    const controls = new Set(['uib-forms-textbox','uib-forms-textarea','uib-forms-email','uib-forms-phone','uib-forms-number','uib-forms-select','uib-forms-checkbox','uib-forms-date','uib-forms-password','uib-forms-rich-text','uib-forms-display-field']);
+    const fields = new Map(form.fields.map(field => [field.node, field]));
+    let count = 0;
+    function copy(node: Node, depth: number): Node | undefined {
+      if (++count > 1500 || depth > 32) throw new Error('Form exceeds canvas limits.');
+      if (node.nodeType === 3) return inert.createTextNode(node.textContent ?? '');
+      if (node.nodeType !== 1) return;
+      const el = node as Element, tag = el.localName;
+      if (el.namespaceURI !== 'http://www.w3.org/1999/xhtml' || omittedTags.has(tag)) return;
+      const field = fields.get(el.getAttribute('data-uip-node') ?? '');
+      if (field && field.visible === false) return;
+      if (controls.has(tag) && field) {
+        const out = inert.createElement(tag);
+        if (typeof field.label === 'string') out.setAttribute('label', field.label.slice(0, 200));
+        if (typeof field.help === 'string') out.setAttribute('help', field.help.slice(0, 500));
+        if (field.required && field.type !== 'boolean') out.setAttribute('required', '');
+        out.setAttribute('disabled', '');
+        return out;
+      }
+      if (tag !== 'uib-forms-form' && !staticTags.has(tag)) return placeholder('Form content unavailable in this view');
+      const out = inert.createElement(tag);
+      if (tag === 'uib-forms-form') {
+        out.setAttribute('disabled', '');
+        const label = el.getAttribute('label'); if (label) out.setAttribute('label', label.slice(0, 200));
+      }
+      for (const child of el.childNodes) { const projected = copy(child, depth + 1); if (projected) out.append(projected); }
+      return out;
+    }
+    const wrapper = inert.createElement('div');
+    for (const child of template.content.childNodes) { const projected = copy(child, 0); if (projected) wrapper.append(projected); }
+    return wrapper;
+  }
   function project(input: Node, depth: number): Node | undefined {
     if (++nodes > 6000 || depth > 64) throw new Error('The working copy exceeds the canvas limits.');
     if (input.nodeType === 3) return inert.createTextNode(input.textContent ?? '');
@@ -91,7 +135,13 @@ export function projectAuthoringPage(document: Document, snapshot: AuthoringSnap
     if (tag === 'uip-component' || element.hasAttribute('data-uip-component') || tag.includes('-')) {
       const id = element.getAttribute('data-uip-component');
       const component = snapshot.components?.find(item => item.id === id);
-      if (!component) return placeholder('Component unavailable in this view');
+      if (!component) {
+        const form = projectForm(id);
+        if (!form) return placeholder('Component unavailable in this view');
+        const node = element.getAttribute('data-uip-node');
+        if (node) { form.dataset.canvasNode = String(nodes); references.set(String(nodes), node); css.push(...layoutRules(metadata, node, nodes)); }
+        return form;
+      }
       // Fixed executable allowlist: package metadata still owns configuration and the catalog.
       const trusted = new Map([
         ['@ui-base/ui:uib-heading','uib-heading'],
