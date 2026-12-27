@@ -1,4 +1,5 @@
 export * from './model.js';
+export * from './dataset-grid.js';
 export * from './source.js';
 export * from './page-links.js';
 export * from './page-admission.js';
@@ -8,3 +9,4 @@ export * from './validation.js';
 export * from './form.js';
 export * from './composition.js';
 export * from './composition-validation.js';
+export { gridQuery } from './dataset-grid-query.js';

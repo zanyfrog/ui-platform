@@ -149,6 +149,7 @@ export function projectAuthoringPage(document: Document, snapshot: AuthoringSnap
         ['@ui-base/ui:uib-panel','uib-panel'],
         ['@ui-base/ui:uib-stack','uib-stack'],
         ['@ui-base/ui:uib-grid','uib-grid'],
+        ['@ui-base/ui:uib-data-grid','uib-data-grid'],
         ['@ui-base/ui:uib-row','uib-row'],
         ['@ui-base/ui:uib-column','uib-column'],
         ['@ui-base/ui:uib-splitter','uib-splitter'],
@@ -172,6 +173,10 @@ export function projectAuthoringPage(document: Document, snapshot: AuthoringSnap
       const output = inert.createElement(admitted ? tag : 'span');
       if (admitted) {
         const nodeId = element.getAttribute('data-uip-node');
+        if (tag === 'uib-data-grid' && nodeId) {
+          const columns = metadata.dataGrids?.find(grid => grid.node === nodeId)?.columns;
+          if (Array.isArray(columns)) output.setAttribute('data-canvas-columns', JSON.stringify(columns.slice(0, 100).map((column, index) => ({ key: `column${index}`, label: typeof column.label === 'string' ? column.label.slice(0, 200) : '' }))));
+        }
         const contracts = component.definition?.builder.settings ?? legacyPackageSettingContracts(component);
         let values: Record<string,unknown> = {};
         try { if (nodeId) values = readNodeSettings(snapshot.source,nodeId,component.definition,contracts); } catch { /* Leave defaults on invalid source. */ }
@@ -249,6 +254,7 @@ export function projectAuthoringPage(document: Document, snapshot: AuthoringSnap
   const nonce = crypto.randomUUID().replaceAll('-', '');
   const token = crypto.randomUUID();
   const bridge = `(() => { const token = ${JSON.stringify(token)}; let scheduled = false;
+    for (const grid of document.querySelectorAll('uib-data-grid[data-canvas-columns]')) { try { const columns = JSON.parse(grid.getAttribute('data-canvas-columns')); if (Array.isArray(columns)) grid.columns = columns; } catch {} }
     const send = () => { scheduled = false; const nodes = [...document.querySelectorAll('[data-canvas-node]')].map(el => {
       const r = el.getBoundingClientRect(); return {id:el.getAttribute('data-canvas-node'), x:r.x, y:r.y, w:r.width, h:r.height};
     }); parent.postMessage({type:'uip-canvas-geometry',token,nodes,height:document.documentElement.scrollHeight}, '*'); };

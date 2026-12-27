@@ -20,6 +20,7 @@ const admittedLayouts = ['stack', 'grid', 'row', 'column', 'splitter', 'accordio
   tag: 'uib-' + name, id: nativeUiBaseName + ':uib-' + name,
   module: './src/layout/uib-' + name + '.js',
 }));
+const admittedDataGrid = { tag: 'uib-data-grid', id: '@ui-base/ui:uib-data-grid', module: './src/data/uib-data-grid.js' } as const;
 export const nativeFormsName = '@ui-base/forms';
 const forms = ['form', 'textbox', 'textarea', 'email', 'phone', 'number', 'checkbox', 'display-field', 'select', 'date', 'password', 'rich-text', 'field', 'input-group'].map(name => ({
   tag: 'uib-forms-' + name, id: nativeFormsName + ':uib-forms-' + name,
@@ -46,7 +47,7 @@ export async function nativeUiBaseEntry(platform: string, declaration?: AppPacka
   const selectedContracts = packageName === nativeUiBaseName && !isVersionCompatible(metadata.version, '^0.5.2') ? admitted.slice(0, 2)
     : packageName === nativeUiBaseName && !isVersionCompatible(metadata.version, '^0.5.3') ? admitted
     : packageName === nativeFormsName && !isVersionCompatible(metadata.version, '^0.1.5') ? forms.filter(entry => !['uib-forms-date', 'uib-forms-password', 'uib-forms-rich-text', 'uib-forms-field', 'uib-forms-input-group'].includes(entry.tag))
-    : packageName === nativeFormsName && !isVersionCompatible(metadata.version, '^0.1.6') ? forms.filter(entry => !['uib-forms-rich-text', 'uib-forms-field', 'uib-forms-input-group'].includes(entry.tag)) : contracts;
+    : packageName === nativeFormsName && !isVersionCompatible(metadata.version, '^0.1.6') ? forms.filter(entry => !['uib-forms-rich-text', 'uib-forms-field', 'uib-forms-input-group'].includes(entry.tag)) : packageName === nativeUiBaseName && isVersionCompatible(metadata.version, '^0.5.5') ? [...contracts, admittedDataGrid] : contracts;
   for (const expected of selectedContracts) {
     const matches = manifest.components?.filter((c: ComponentManifestEntry) => c.tagName === expected.tag) ?? [];
     if (matches.length !== 1) throw new Error('Native component contract is missing or ambiguous.');
@@ -67,5 +68,5 @@ export async function nativeUiBaseEntry(platform: string, declaration?: AppPacka
 }
 
 export function assertNativeUiBaseModule(modulePath: string, packageName = nativeUiBaseName): void {
-  if (!(packageName === nativeFormsName ? forms : [...admitted, ...admittedLayouts]).some(entry => entry.module === modulePath)) throw new Error('Only explicitly admitted native entry modules are available.');
+  if (!(packageName === nativeFormsName ? forms : [...admitted, ...admittedLayouts, admittedDataGrid]).some(entry => entry.module === modulePath)) throw new Error('Only explicitly admitted native entry modules are available.');
 }

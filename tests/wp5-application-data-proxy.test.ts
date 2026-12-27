@@ -131,6 +131,17 @@ it('routes Records eligibility through the authenticated development runtime to 
     expect((await post({ ...body, datasetId: 'foreign-dataset' })).status).toBe(503);
     expect((await post(body, {}, 'foreign-app')).status).toBe(503);
     expect((await post({ ...body, fieldIds: ['x'.repeat(8192)] })).status).toBe(503);
+    const schemaPost = (intent: unknown, headers: Record<string, string> = {}, application = appId) => fetch(
+      'http://127.0.0.1:' + appPort + '/api/apps/' + application + '/application-data/schema', {
+        method: 'POST', headers: { origin, cookie: 'fixture-session=active', ...headers }, body: JSON.stringify(intent),
+      });
+    const schemaResponse = await schemaPost({ datasetId, fieldIds: ['id', 'flag'] });
+    expect(schemaResponse.status).toBe(200);
+    expect(await schemaResponse.json()).toEqual({ dataset: { id: datasetId }, fields: [{ id: 'id', key: 'id' }, { id: 'flag', key: 'flag' }] });
+    expect((await schemaPost({ datasetId, fieldIds: ['secret'] })).status).toBe(403);
+    expect((await schemaPost({ datasetId, fieldIds: ['id'] }, { cookie: '' })).status).toBe(401);
+    expect((await schemaPost({ datasetId: 'foreign', fieldIds: ['id'] })).status).toBe(503);
+    expect((await schemaPost({ datasetId, fieldIds: ['id'], actor: 'admin' })).status).toBe(403);
 
     const preview = 'http://127.0.0.1:58761';
     let validSavedRevision = true;
@@ -154,6 +165,7 @@ it('routes Records eligibility through the authenticated development runtime to 
     expect((await previewRequest(expectedQuery, 'queries', { referer: preview + '/different-page' })).status).toBe(403);
     expect((await previewRequest(expectedQuery, 'queries', { cookie: 'fixture-session=second' })).status).toBe(403);
     expect((await previewRequest({ datasetId, operation: 'update', records: [{ id: 'open', flag: true }] }, 'operations')).status).toBe(403);
+    expect((await previewRequest({ datasetId, fieldIds: ['id'] }, 'schema')).status).toBe(403);
     validSavedRevision = false;
     expect((await previewRequest(expectedQuery)).status).toBe(403);
     expect(watchedRows.map(name => readFileSync(join(applied.paths.ormData, name)))).toEqual(priorRowBytes);

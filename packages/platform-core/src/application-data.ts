@@ -1,10 +1,11 @@
 import type { ProtectedRead, ProtectedWrite, ProtectedRecordDelete } from '@ui-platform/dataset-operations';
 
-export type ApplicationDataPath = 'queries' | 'operations' | 'record-eligibility';
+export type ApplicationDataPath = 'queries' | 'operations' | 'record-eligibility' | 'schema';
+export type SchemaIntent = { datasetId: string; fieldIds: string[]; includeTypes?: boolean };
 export type RecordEligibilityIntent = { datasetId: string; fieldIds: string[] } &
   ({ operation: 'create' } | { operation: 'update'; recordId: string | number });
 export interface ApplicationDataTransport {
-  send(path: ApplicationDataPath, intent: ProtectedRead | ProtectedWrite | ProtectedRecordDelete | RecordEligibilityIntent): Promise<unknown>;
+  send(path: ApplicationDataPath, intent: ProtectedRead | ProtectedWrite | ProtectedRecordDelete | RecordEligibilityIntent | SchemaIntent): Promise<unknown>;
 }
 export interface ApplicationDataHttpOptions {
   endpoint?: string;
@@ -46,6 +47,7 @@ export function createSessionApplicationDataTransport(options: Omit<ApplicationD
 export class ApplicationDataClient {
   constructor(private readonly transport: ApplicationDataTransport) {}
   recordEligibility(intent: RecordEligibilityIntent): Promise<unknown> { return this.transport.send('record-eligibility', intent); }
+  schema(intent: SchemaIntent): Promise<unknown> { return this.transport.send('schema', intent); }
   query(intent: ProtectedRead): Promise<unknown> { return this.transport.send('queries', intent); }
   execute(intent: ProtectedWrite): Promise<unknown> { return this.transport.send('operations', intent); }
   deleteRecordTarget(intent: ProtectedRecordDelete): Promise<unknown> { return this.transport.send('operations', intent); }
@@ -63,6 +65,8 @@ export function createApplicationDataServices(client = new ApplicationDataClient
     'dataset.deleteRecord': input => client.deleteRecordTarget(input as ProtectedRecordDelete),
     'dataset.write': input => client.execute(input as ProtectedWrite),
     'dataset.read': input => client.query({ ...(input as ProtectedRead), mode: 'read' }),
+    'dataset.gridQuery': input => client.query({ ...((input as { query: ProtectedRead }).query), mode: 'read' }),
+    'dataset.schema': input => { const value = input as SchemaIntent; return client.schema({ datasetId: value.datasetId, fieldIds: value.fieldIds, ...(value.includeTypes ? { includeTypes: true } : {}) }); },
     'workflow.run': async input => {
       const response = await fetch(`${(options.endpoint ?? '/api/application-data').replace(/\/$/, '')}/workflows`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) });
       if (response.status === 401) throw Object.assign(new Error('Sign in before running the Workflow. Your session may have expired.'), { code: 'WORKFLOW_REQUEST_DENIED', commitOutcome: 'not-committed' });

@@ -13,6 +13,7 @@ export type Expression = import('@ui-platform/dataset-operations/expression').Pr
 export interface Binding { node: string; target: string; value: Expression }
 export type Action =
   | { kind: 'form-submit' | 'form-reset'; target: string }
+  | { kind: 'form-load-record'; target: string }
   | { kind: 'set'; state: string; value: Expression }
   | { kind: 'emit'; event: string; payload?: Record<string, Expression> }
   | { kind: 'navigate'; to: Expression }
@@ -37,6 +38,7 @@ export interface ArtifactMetadata {
   bindings?: Binding[];
   conditions?: Array<{ node: string; when: Expression }>;
   repeaters?: Array<{ node: string; collection: Expression; item: string; index?: string }>;
+  dataGrids?: Array<{ node: string; datasetId: string; resultState: string; columns: Array<{ fieldId: string; label: string; sortable?: boolean }>; defaultSort?: { fieldId: string; direction: 'asc' | 'desc' }; filters?: Array<{ fieldId: string; label: string; type: 'boolean' | 'text'; enabled: boolean; defaultValue?: string | boolean }> }>;
   events?: Array<{ node: string; event: string; actions: Action[] }>;
   onLoad?: Action[];
   layout?: Record<string, { base?: LayoutRule; tablet?: LayoutRule; mobile?: LayoutRule }>;

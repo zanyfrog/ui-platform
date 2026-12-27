@@ -3,6 +3,15 @@ import { expect, it } from 'vitest';
 import { projectAuthoringPage } from '../src/client/visual-artifacts/authoring-canvas.js';
 const heading = {id:'@ui-base/ui:uib-heading',tagName:'uib-heading',name:'Heading',presentation:{settings:{size:{type:'select' as const,options:['compact','default','large']},align:{type:'select' as const,options:['start','center','end']}}}};
 const metadata = {kind:'page',artifactId:'page-1',layout:{}};
+it('projects an admitted Data Grid without accepting authored scripts', () => {
+  const grid = { id: '@ui-base/ui:uib-data-grid', tagName: 'uib-data-grid', name: 'Data Grid', definition: { builder: { settings: {} }, runtime: { slots: [] } } } as any;
+  const source = '<uib-data-grid data-uip-node="grid" data-uip-component="@ui-base/ui:uib-data-grid" onclick="alert(1)"></uib-data-grid>';
+  const result = projectAuthoringPage(document, { key: 'grid', source, metadata: JSON.stringify({ ...metadata, dataGrids: [{ node: 'grid', columns: [{ fieldId: 'field-1', label: 'Contact' }] }] }), artifactId: 'page-1', partial: false, components: [grid] });
+  const node = new DOMParser().parseFromString(result.html, 'text/html').querySelector('uib-data-grid');
+  expect(node).not.toBeNull(); expect(node!.hasAttribute('onclick')).toBe(false);
+  expect(JSON.parse(node!.getAttribute('data-canvas-columns')!)).toEqual([{ key: 'column0', label: 'Contact' }]);
+  expect(result.references.get(node!.getAttribute('data-canvas-node')!)).toBe('grid');
+});
 it('renders inline paragraph formatting without exposing authored links or event handlers', () => {
   const source = '<p data-uip-node="intro">Hello <b>bold</b> <i>italic</i> <u>underlined</u> <a href="javascript:alert(1)" onclick="alert(2)">link</a></p>';
   const result = projectAuthoringPage(document,{key:'inline',source,metadata:JSON.stringify(metadata),artifactId:'page-1',partial:false});

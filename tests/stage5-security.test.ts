@@ -235,6 +235,22 @@ it('frozen snapshot A executes Form/calculation/query/delete through real DOE an
   await mkdir('evidence/v1-stage5-local', { recursive: true }); await writeFile('evidence/v1-stage5-local/release-results.json', JSON.stringify({ environment: 'isolated Windows; snapshot primitive and actual DOE/I-AM; fixture schema binding', release: 'release-a', schema: 'schema-a', afterDraftB: 'Ada-A', currentFieldDenial: 'name omitted', currentRoleRevocation: 'denied', delete: 'committed', productionQualification: false }, null, 2));
 });
 
+it('authorizes sorting only saved sortable fields through the protected released query', async () => {
+  const f = await directory(), data = await datasetFixture(f.root, f.directory);
+  const composition = path.join(f.root, 'app/presentation/versions/v1/composition'); await mkdir(composition, { recursive: true });
+  const metadata = { schemaVersion: 1, artifactId: 'grid-page', kind: 'page', name: 'grid', displayName: 'Grid', state: { rows: null }, onLoad: [{ kind: 'service', reference: 'dataset.read', resultState: 'rows', input: { literal: { datasetId: 'ds-a', select: ['id', 'name'], limit: 10 } } }], dataGrids: [{ node: 'grid', datasetId: 'ds-a', resultState: 'rows', columns: [{ fieldId: 'name', label: 'Name', sortable: true }, { fieldId: 'id', label: 'Id' }] }] };
+  await writeFile(path.join(composition, 'page.visual.json'), JSON.stringify(metadata));
+  const admission = await inspectPublishedComposition(composition, 'app-a', 'release-a', 'schema-a');
+  const contracts = new ReleasedContracts({ async read() { return admission; } }, async () => true), engine = contracts.createEngine(data.orm, data.resources, data.planner, data.triggers);
+  const actor = { enrollment: f.enrollment, sessionId: 'grid-session', releaseId: 'release-a' }, lease = await data.iam.lease(actor); cleanup.push(() => lease.close());
+  const trusted = { context: lease.context, actor: { type: 'user' as const, userId: 'user-a' }, authorityId: 'resources', applicationId: 'app-a', source: { type: 'api' as const } };
+  const execute = (values: any) => contracts.execute(engine, trusted, { releaseId: 'release-a', artifactId: 'grid-page', contract: 'grid-query:grid', values }, async () => data.iam.authorize(lease.context, 'ui.artifact.view', { authorityId: 'resources', applicationId: 'app-a', kind: 'artifact', id: 'grid-page', parentId: 'app-a' }));
+  expect(await execute({ fieldId: 'name', direction: 'asc' })).toEqual([]);
+  await expect(execute({ fieldId: 'id', direction: 'asc' })).rejects.toThrow();
+  await expect(execute({ fieldId: 'name', direction: 'invalid' })).rejects.toThrow();
+  await expect(execute({ fieldId: 'name', direction: 'desc', select: ['secret'] })).rejects.toThrow();
+});
+
 it('browser service adapter keeps existing Form signatures while sending only release locators and values, with no actor/definition claims', async () => {
   const calls: any[] = [];
   const metadata: any = { artifactId: 'form-a', form: { datasetId: 'ds-a', primaryKey: 'id' } };

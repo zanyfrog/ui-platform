@@ -42,6 +42,16 @@ export function validateArtifact(artifact: RuntimeArtifact, components: RuntimeA
     // Never construct identity/dependency maps from refused source markup.
     if (parsed.diagnostics.some(diagnostic => diagnostic.severity === 'error')) return diagnostics;
     const nodes = new Map(parsed.nodes.filter(n => n.id).map(n => [n.id!, n]));
+    const gridNodes = new Set<string>();
+    for (const grid of m.dataGrids ?? []) {
+      const node = nodes.get(grid.node);
+      if (!node || node.attributes['data-uip-component'] !== '@ui-base/ui:uib-data-grid' || gridNodes.has(grid.node)) error('A Data Grid configuration requires one unique managed Data Grid node.', grid.node);
+      gridNodes.add(grid.node);
+      const matching = (m.onLoad ?? []).filter(action => action.kind === 'service' && action.reference === 'dataset.read' && action.resultState === grid.resultState && action.input && typeof action.input === 'object' && 'literal' in action.input && (action.input.literal as any)?.datasetId === grid.datasetId);
+      if (matching.length !== 1 || !Array.isArray(grid.columns) || grid.columns.some(column => typeof column.fieldId !== 'string' || !column.fieldId || typeof column.label !== 'string' || column.label.length > 200)) error('A Data Grid needs one protected Dataset query and valid field identities.', grid.node);
+      if (grid.columns?.some(column => column.sortable !== undefined && typeof column.sortable !== 'boolean') || grid.defaultSort && (!['asc', 'desc'].includes(grid.defaultSort.direction) || !grid.columns.some(column => column.fieldId === grid.defaultSort!.fieldId && column.sortable))) error('A Data Grid default sort must reference a sortable column and direction.', grid.node);
+      if (grid.filters && (!Array.isArray(grid.filters) || grid.filters.length > 16 || new Set(grid.filters.map(f => f?.fieldId)).size !== grid.filters.length || grid.filters.some(f => !f || typeof f !== 'object' || !grid.columns.some(c => c.fieldId === f.fieldId) || !['boolean', 'text'].includes(f.type) || typeof f.enabled !== 'boolean' || typeof f.label !== 'string' || f.label.length > 200 || f.defaultValue !== undefined && (typeof f.defaultValue !== (f.type === 'boolean' ? 'boolean' : 'string') || typeof f.defaultValue === 'string' && f.defaultValue.length > 512)))) error('Data Grid filters must use unique configured fields and compatible equality values.', grid.node);
+    }
     if (m.modes) {
       if (!Object.hasOwn(m.modes.overrides, m.modes.default)) error('Default mode must exist.');
       for (const overrides of Object.values(m.modes.overrides)) for (const [node, override] of Object.entries(overrides)) {
@@ -137,7 +147,7 @@ export function validateArtifact(artifact: RuntimeArtifact, components: RuntimeA
     for (const condition of m.conditions ?? []) { requireNode(condition.node); expression(condition.when); if (typeof condition.when !== 'string' && 'version' in condition.when && expressionType(condition.when, new Map(formExpressionFields(m).map(f => [f.fieldId, f.type]))) !== 'boolean') error('Versioned conditions must return Boolean values.', condition.node); }
     for (const repeater of m.repeaters ?? []) { requireNode(repeater.node); expression(repeater.collection); if (!/^[A-Za-z]\w*$/.test(repeater.item) || ['public', 'local', 'route', 'context', 'event', ...Object.keys(m.sources ?? {})].includes(repeater.item)) error('Repeater alias conflicts with a named source.'); }
     const action = (item: import('./model.js').Action) => {
-      if (item.kind === 'form-submit' || item.kind === 'form-reset') {
+      if (item.kind === 'form-submit' || item.kind === 'form-reset' || item.kind === 'form-load-record') {
         const target = typeof item.target === 'string' ? requireNode(item.target) : undefined;
         const form = components.find(c => c.metadata.componentId === target?.attributes['data-uip-component']);
         if (!form?.metadata.form || Object.keys(item).some(key => !['kind','target'].includes(key))) error('Form action requires a managed Form target.');
@@ -172,11 +182,12 @@ export function validateArtifact(artifact: RuntimeArtifact, components: RuntimeA
     for (const event of m.events ?? []) {
       if (typeof event.event !== 'string' || !/^[A-Za-z][\w:-]*$/.test(event.event)) error('A valid event name is required.', event.node);
       const node = requireNode(event.node);
+      if (event.actions.some(item => item.kind === 'form-load-record') && (event.event !== 'uib-record-select' || node?.attributes['data-uip-component'] !== '@ui-base/ui:uib-data-grid' || !(m.dataGrids ?? []).some(grid => grid.node === event.node))) error('Load record requires a configured Data Grid record-selection event.', event.node);
       const nested = components.find(c => c.metadata.componentId === node?.attributes['data-uip-component']);
       if (nested && !nested.metadata.public?.events[event.event]) error(`Undeclared nested public event: ${event.event}.`, event.node);
       event.actions.forEach(action);
     }
-    m.onLoad?.forEach(item => { if (item.kind === 'form-submit' || item.kind === 'form-reset') error('Form actions require an explicit event.'); else action(item); });
+    m.onLoad?.forEach(item => { if (item.kind === 'form-submit' || item.kind === 'form-reset' || item.kind === 'form-load-record') error('Form actions require an explicit event.'); else action(item); });
     for (const [name, source] of Object.entries(m.sources ?? {})) if (source.kind === 'service' && !services.includes(source.reference ?? '')) warning(`Named source ${name} is supported but has no executable adapter: ${source.reference}.`);
     for (const id of Object.keys(m.layout ?? {})) if (!isWrapper(requireNode(id))) error('Declarative layout requires a Builder wrapper.', id);
     const workflowIds = [...(m.onLoad ?? []), ...(m.events ?? []).flatMap(event => event.actions)].flatMap(action => action.kind === 'workflow' ? [action.workflowId] : []);

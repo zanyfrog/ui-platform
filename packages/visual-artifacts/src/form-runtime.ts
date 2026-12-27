@@ -19,13 +19,15 @@ function selectionControl(host: HTMLElement, editor: TextControl) {
     typeof api.selectionEnd === 'number' ? api : editor;
 }
 
-export function attachFormRuntime(metadata: ArtifactMetadata, root: ShadowRoot, state: Record<string, unknown>, options: FormRuntimeOptions, readInputs: () => Record<string, unknown>, render: () => void, emit: (name: string, payload: Record<string, unknown>) => void) {
+export function attachFormRuntime(metadata: ArtifactMetadata, root: ShadowRoot, state: Record<string, unknown>, options: FormRuntimeOptions, readInputs: () => Record<string, unknown>, render: () => void, emit: (name: string, payload: Record<string, unknown>) => void, selectionChanged?: (datasetId: string, recordId: string) => void) {
   const form = metadata.form!;
   const lookups = new Map<string, { key: string; items?: LookupOption[]; error?: string }>();
   let original: Record<string, unknown> = {}, identity = '', generation = 0, disposed = false, loading = false;
   let assignmentOperation: 'create' | 'edit' | undefined;
   let activeInputs: Record<string, unknown> | undefined;
   let selectedByUser: string | undefined;
+  let pendingSelection: { id: string; resolve: (accepted: boolean) => void } | undefined;
+  const finishSelection = (accepted: boolean) => { const pending = pendingSelection; pendingSelection = undefined; pending?.resolve(accepted); };
   let recordChoices: { key: string; items?: LookupOption[]; error?: string } | undefined;
   const inputs = () => activeInputs ?? readInputs();
   const pendingSwitchMessage = 'Save or reset your changes before selecting another record.';
@@ -40,7 +42,7 @@ export function attachFormRuntime(metadata: ArtifactMetadata, root: ShadowRoot, 
   };
   function initialize() {
     const requested = { ...readInputs() };
-    if (selectedByUser !== undefined && requested.recordSelectorLabel) requested.recordId = selectedByUser || undefined;
+    if (selectedByUser !== undefined) { requested.recordId = selectedByUser || undefined; requested.initialRecord = undefined; }
     const next = JSON.stringify([requested.operation ?? 'create', requested.recordId, requested.initialRecord]);
     if (next === identity) {
       activeInputs = requested;
@@ -65,10 +67,12 @@ export function attachFormRuntime(metadata: ArtifactMetadata, root: ShadowRoot, 
       loading = true;
       void Promise.resolve().then(() => service(form.submit.readService, { datasetId: form.datasetId, where: { field: form.primaryKey, op: 'eq', value: inputs().recordId } })).then(result => {
         if (disposed || current !== generation) return;
-        if (form.assignment && Array.isArray(result) && !result.length) { assignmentOperation = 'create'; loading = false; render(); return; }
+        if (form.assignment && Array.isArray(result) && !result.length) { assignmentOperation = 'create'; loading = false; render(); if (pendingSelection?.id === inputs().recordId) finishSelection(false); return; }
         if (!Array.isArray(result) || !result[0]) throw new Error('Record was not found or read was denied.');
         original = structuredClone(result[0]); state.values = structuredClone(original); loading = false; render();
-      }).catch(error => { if (!disposed && current === generation) { loading = false; state.submitError = String(error); render(); } });
+        if (typeof inputs().recordId === 'string') selectionChanged?.(form.datasetId, inputs().recordId as string);
+        if (pendingSelection?.id === inputs().recordId) finishSelection(true);
+      }).catch(error => { if (!disposed && current === generation) { loading = false; state.submitError = String(error); render(); if (pendingSelection?.id === inputs().recordId) finishSelection(false); } });
     }
   }
   function paint() {
@@ -269,6 +273,15 @@ export function attachFormRuntime(metadata: ArtifactMetadata, root: ShadowRoot, 
       if (disposed || current !== generation) return;
       if (!Array.isArray(saved) || !saved[0]) throw new Error('Write committed, but the saved record could not be read. Do not automatically repeat the submission.');
       original = structuredClone(saved[0]); state.values = structuredClone(original); state.savedRecord = structuredClone(original);
+      // Refresh the selected label from the authorized read-back, without a
+      // second unbounded query or replacing the selector's record identity.
+      const label = typeof inputs().recordSelectorLabel === 'string' ? inputs().recordSelectorLabel as string : '';
+      if (recordChoices?.items && label && options.fieldAuthorization?.[form.datasetId]?.[label]?.read !== false &&
+          form.fields.some(field => field.key === label && field.type === 'string')) {
+        const savedId = String(original[form.primaryKey] ?? '');
+        const choice = recordChoices.items.find(item => item.value === savedId);
+        if (choice && typeof original[label] === 'string') choice.label = original[label] as string;
+      }
       if (form.assignment) assignmentOperation = 'edit';
       state.dirty = false; state.submitted = true;
       notify('submitSucceeded', result);
@@ -281,7 +294,14 @@ export function attachFormRuntime(metadata: ArtifactMetadata, root: ShadowRoot, 
   root.addEventListener('input', capture); root.addEventListener('change', capture);
   root.addEventListener('uib-forms-checkbox-change', capture);
   root.addEventListener('uib-forms-form-submit', submit);
-  return { paint, captureFocus, prepare() {
+  return { paint, captureFocus, selectRecord(datasetId: string, recordId: string): Promise<boolean> {
+    if (disposed || datasetId !== form.datasetId || typeof recordId !== 'string' || !recordId || operation() !== 'edit' || loading || inputs().disabled || inputs().readOnly || state.dirty || state.submitting || state.commitOutcome === 'unknown' || (state.commitOutcome === 'committed' && !state.submitted)) {
+      if (!disposed && (state.dirty || state.submitting || state.commitOutcome === 'unknown' || (state.commitOutcome === 'committed' && !state.submitted))) { state.submitError = pendingSwitchMessage; render(); }
+      return Promise.resolve(false);
+    }
+    if (inputs().recordId === recordId) return Promise.resolve(true);
+    return new Promise(resolve => { pendingSelection = { id: recordId, resolve }; selectedByUser = recordId; render(); });
+  }, prepare() {
     initialize();
     const calculations = formCalculations(metadata);
     for (const c of calculations) { const f = form.fields.find(f => f.datasetFieldId === c.fieldId)!; delete values()[f.key]; }
@@ -290,5 +310,5 @@ export function attachFormRuntime(metadata: ArtifactMetadata, root: ShadowRoot, 
       const readable = Object.fromEntries(Object.entries(values()).filter(([key]) => options.fieldAuthorization?.[form.datasetId]?.[key]?.read !== false));
       Object.assign(values(), calculateFields(calculations, formExpressionFields(metadata), readable)); state.calculationError = undefined;
     } catch { state.calculationError = 'Calculated fields require valid, readable dependency values.'; }
-  }, destroy() { disposed = true; generation++; root.removeEventListener('input', capture); root.removeEventListener('change', capture); root.removeEventListener('uib-forms-checkbox-change', capture); root.removeEventListener('uib-forms-form-submit', submit); } };
+  }, destroy() { disposed = true; generation++; finishSelection(false); root.removeEventListener('input', capture); root.removeEventListener('change', capture); root.removeEventListener('uib-forms-checkbox-change', capture); root.removeEventListener('uib-forms-form-submit', submit); } };
 }

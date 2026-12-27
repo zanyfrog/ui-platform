@@ -18,6 +18,20 @@ export function releasedRuntimeServices(options: { releaseId: string; metadata: 
     return response.json();
   }
   return {
+    'dataset.gridQuery': async (input: any) => {
+      const grids = (m.dataGrids ?? []).filter(grid => grid.node === input?.node && grid.datasetId === input?.datasetId);
+      if (grids.length !== 1) return denied();
+      const hasSort = input?.fieldId !== undefined || input?.direction !== undefined;
+      if (hasSort && (!grids[0]!.columns.some(column => column.fieldId === input?.fieldId && column.sortable) || !['asc', 'desc'].includes(input?.direction))) return denied();
+      const filters = input?.filters ?? [];
+      if (!Array.isArray(filters) || filters.length > 16 || new Set(filters.map((f: any) => f?.fieldId)).size !== filters.length || filters.some((f: any) => { const d = grids[0]!.filters?.find(item => item.enabled && item.fieldId === f?.fieldId); return !d || typeof f.value !== (d.type === 'boolean' ? 'boolean' : 'string') || Object.keys(f).some(key => !['fieldId', 'value'].includes(key)); })) return denied();
+      return send(`grid-query:${grids[0]!.node}`, { ...(hasSort ? { fieldId: input.fieldId, direction: input.direction } : {}), ...(filters.length ? { filters } : {}) });
+    },
+    'dataset.schema': async (input: any) => {
+      const grids = (m.dataGrids ?? []).filter(grid => grid.datasetId === input?.datasetId && grid.node === input?.node);
+      if (grids.length !== 1 || Object.keys(input ?? {}).some(key => !['datasetId', 'node', 'fieldIds', 'includeTypes'].includes(key)) || input.includeTypes !== undefined && input.includeTypes !== true || Boolean(input.includeTypes) !== (grids[0]!.filters ?? []).some(filter => filter.enabled) || JSON.stringify(input.fieldIds) !== JSON.stringify(grids[0]!.columns.map(column => column.fieldId))) return denied();
+      return send(`grid-schema:${grids[0]!.node}`, {});
+    },
     'dataset.write': async (input: any) => {
       if (!m.form || input?.datasetId !== m.form.datasetId || !['insert', 'update'].includes(input.operation) || !Array.isArray(input.records) || input.records.length !== 1) return denied();
       return send('form', { operation: input.operation === 'insert' ? 'create' : 'edit', record: input.records[0] });

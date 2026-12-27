@@ -1332,6 +1332,120 @@
   defineUiBaseElement("uib-tabs", UibTabs);
   defineUiBaseElement("uib-splitter", UibSplitter);
 
+  // node_modules/@ui-base/ui/src/data/uib-data-grid.js
+  var UibDataGrid = class extends HTMLElement {
+    static get observedAttributes() {
+      return ["loading", "empty-label", "label", "selection-key", "selected-identity", "sort-field", "sort-direction"];
+    }
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" });
+      this._rows = [];
+      this._columns = [];
+    }
+    connectedCallback() {
+      this.render();
+    }
+    attributeChangedCallback() {
+      if (this.isConnected) this.render();
+    }
+    get rows() {
+      return this._rows;
+    }
+    set rows(value) {
+      this._rows = Array.isArray(value) ? value : [];
+      if (this.isConnected) this.render();
+    }
+    get columns() {
+      return this._columns;
+    }
+    set columns(value) {
+      this._columns = Array.isArray(value) ? value.filter((column) => column && typeof column.key === "string" && !["__proto__", "prototype", "constructor"].includes(column.key)) : [];
+      if (this.isConnected) this.render();
+    }
+    render() {
+      const root = this.shadowRoot;
+      root.replaceChildren();
+      const style = document.createElement("style");
+      style.textContent = ":host{display:block;font-family:var(--uib-font-family-sans,system-ui);color:var(--uib-color-ink,#13294b)}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;text-align:left}th,td{padding:.65rem;border-bottom:1px solid var(--uib-color-border,#d9e0ea)}th{background:var(--uib-color-surface-soft,#f8fbff)}tr[aria-selected=true]{background:var(--uib-color-surface-selected,#e5efff)}[role=status]{padding:.75rem}";
+      root.append(style);
+      if (this.hasAttribute("loading")) {
+        const status = document.createElement("div");
+        status.setAttribute("role", "status");
+        status.textContent = "Loading records\u2026";
+        root.append(status);
+        return;
+      }
+      if (!this._columns.length) {
+        const status = document.createElement("div");
+        status.setAttribute("role", "status");
+        status.textContent = this._rows.length ? "No columns configured." : this.getAttribute("empty-label") || "No records found.";
+        root.append(status);
+        return;
+      }
+      const wrap = document.createElement("div");
+      wrap.className = "scroll";
+      const table = document.createElement("table");
+      table.setAttribute("aria-label", this.getAttribute("label") || "Records");
+      const head = table.createTHead().insertRow();
+      const identityKey = this.getAttribute("selection-key");
+      const selectable = identityKey && !["__proto__", "prototype", "constructor"].includes(identityKey);
+      if (selectable) {
+        const th = document.createElement("th");
+        th.scope = "col";
+        th.textContent = "Select";
+        head.append(th);
+      }
+      for (const column of this._columns) {
+        const th = document.createElement("th");
+        th.scope = "col";
+        if (column.sortable === true && typeof column.fieldId === "string" && column.fieldId) {
+          const active = this.getAttribute("sort-field") === column.fieldId;
+          const direction = this.getAttribute("sort-direction") === "desc" ? "desc" : "asc";
+          if (active) th.setAttribute("aria-sort", direction === "asc" ? "ascending" : "descending");
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = `${column.label || column.key}${active ? direction === "asc" ? " \u25B2" : " \u25BC" : ""}`;
+          button.addEventListener("click", () => this.dispatchEvent(new CustomEvent("uib-sort-request", { bubbles: true, composed: true, detail: { fieldId: column.fieldId, direction: active && direction === "asc" ? "desc" : "asc" } })));
+          th.append(button);
+        } else th.textContent = column.label || column.key;
+        head.append(th);
+      }
+      const body = table.createTBody();
+      if (!this._rows.length) {
+        const cell = body.insertRow().insertCell();
+        cell.colSpan = this._columns.length + (selectable ? 1 : 0);
+        cell.setAttribute("role", "status");
+        cell.textContent = this.getAttribute("empty-label") || "No records found.";
+      }
+      for (const row of this._rows) {
+        const tr = body.insertRow();
+        if (selectable) {
+          const td = tr.insertCell(), button = document.createElement("button");
+          button.type = "button";
+          button.textContent = "Select";
+          const identity = row && typeof row === "object" && Object.hasOwn(row, identityKey) ? row[identityKey] : void 0;
+          if (typeof identity !== "string" || !identity) button.disabled = true;
+          else {
+            const selected = identity === this.getAttribute("selected-identity");
+            tr.setAttribute("aria-selected", String(selected));
+            button.setAttribute("aria-pressed", String(selected));
+            button.addEventListener("click", () => this.dispatchEvent(new CustomEvent("uib-record-select", { bubbles: true, composed: true, detail: { identity } })));
+          }
+          td.append(button);
+        }
+        for (const column of this._columns) {
+          const td = tr.insertCell();
+          const value = row && typeof row === "object" && Object.hasOwn(row, column.key) ? row[column.key] : null;
+          td.textContent = value == null ? "" : String(value);
+        }
+      }
+      wrap.append(table);
+      root.append(wrap);
+    }
+  };
+  defineUiBaseElement("uib-data-grid", UibDataGrid);
+
   // node_modules/@ui-base/ui/src/help/uib-help.js
   var styles4 = `
 :host{display:inline-flex;color:var(--uib-help-color,var(--uib-color-primary,#174a8b));font-family:var(--uib-font-family-sans,Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);line-height:1.35}*,*::before,*::after{box-sizing:border-box}.uib-help{position:relative;display:inline-flex;align-items:center}.uib-help__button{display:inline-flex;align-items:center;justify-content:center;width:1.35rem;height:1.35rem;min-width:1.35rem;border:1px solid var(--uib-help-border,var(--uib-color-border-strong,#aab8cc));border-radius:var(--uib-radius-pill,999px);background:var(--uib-help-background,var(--uib-color-surface,#fff));color:var(--uib-help-color,var(--uib-color-primary,#174a8b));cursor:help;padding:0}.uib-help__button:focus-visible{outline:none;box-shadow:var(--uib-focus-ring,0 0 0 4px rgba(23,74,139,.25))}.uib-help__tooltip{position:absolute;z-index:var(--uib-z-index-tooltip,1200);inset-block-start:calc(100% + .45rem);inset-inline-start:50%;transform:translateX(-50%);width:max-content;max-width:min(22rem,calc(100vw - 2rem));padding:.65rem .75rem;border:1px solid var(--uib-color-border,#d9e2f0);border-radius:var(--uib-radius-md,.75rem);background:var(--uib-color-ink,#13294b);color:var(--uib-color-primary-contrast,#fff);box-shadow:var(--uib-shadow-md,0 14px 40px rgba(10,31,68,.1));font-size:var(--uib-font-size-sm,.875rem);line-height:1.45}.uib-help__tooltip[hidden]{display:none}.uib-help--inline{display:inline-flex;max-width:100%;color:var(--uib-help-inline-color,var(--uib-color-muted,#53657f));font-size:var(--uib-font-size-sm,.875rem)}.uib-help__inline{display:inline-flex;gap:.35rem;align-items:flex-start;line-height:1.45}.uib-help__inline uib-icon{margin-top:.1rem}@media(max-width:420px){.uib-help__tooltip{inset-inline-start:auto;inset-inline-end:0;transform:none;max-width:calc(100vw - 2rem)}}

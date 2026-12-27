@@ -11,6 +11,8 @@ import { attachFormRuntime } from './form-runtime.js';
 import type { FormRuntimeOptions } from './form-runtime.js';
 import { readPackageSettings, valueErrors } from './model.js';
 import { validateArtifact } from './validation.js';
+import { resolveDatasetGridColumns } from './dataset-grid.js';
+import { gridQuery } from './dataset-grid-query.js';
 import type { Action, ArtifactMetadata, FunctionContext, LayoutRule, PackageComponent, RuntimeArtifact } from './model.js';
 
 export interface RuntimeOptions extends FormRuntimeOptions {
@@ -33,7 +35,7 @@ export interface RuntimeOptions extends FormRuntimeOptions {
   /** Explicit saved Page paths admitted by the owning pathname host. */
   pageRoutes?: string[];
 }
-export interface ArtifactInstance { host: HTMLElement; root: ShadowRoot; state: Record<string, unknown>; update: (inputs: Record<string, unknown>) => void; destroy: () => void; formAction?: (kind: 'form-submit' | 'form-reset') => void }
+export interface ArtifactInstance { host: HTMLElement; root: ShadowRoot; state: Record<string, unknown>; update: (inputs: Record<string, unknown>) => void; destroy: () => void; formAction?: (kind: 'form-submit' | 'form-reset') => void; selectFormRecord?: (datasetId: string, recordId: string) => Promise<boolean>; onFormSelection?: (listener: (datasetId: string, recordId: string) => void) => void }
 
 export async function loadRuntimePackages(packages: PackageComponent[]): Promise<void> {
   for (const pkg of packages) if (pkg.moduleUrl) await import(/* @vite-ignore */ pkg.moduleUrl);
@@ -59,6 +61,12 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
   const state = options.sharedScope?.state ?? structuredClone(m.state ?? {});
   let inputs: Record<string, unknown> = {}, disposed = false;
   const data: Record<string, unknown> = options.sharedScope?.data ?? {};
+  const gridColumns = new Map<string, Array<{ key: string; label: string }> | null>();
+  const selectedGridRecords = new Map<string, string>();
+  const gridSorts = new Map<string, { fieldId: string; direction: 'asc' | 'desc' }>();
+  const gridFilters = new Map<string, Array<{ fieldId: string; value: string | boolean }>>();
+  const gridFilterBars = new Map<string, HTMLElement>();
+  const gridSchemaTypes = new Map<string, Map<string, string>>();
   const nested = new Map<string, ArtifactInstance>();
   const boundEvents = new Map<HTMLElement, Array<{ name: string; listener: EventListener }>>();
   let actionError: string | undefined;
@@ -148,13 +156,50 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
   };
   const repaint = () => { if (options.sharedScope) for (const render of options.sharedScope.subscribers) render(); else render(); };
   const requestGenerations = options.sharedScope ? options.sharedScope.requestGenerations ??= new Map<string, number>() : new Map<string, number>();
+  const sortedGridInput = (grid: NonNullable<ArtifactMetadata['dataGrids']>[number], sort?: { fieldId: string; direction: 'asc' | 'desc' }, filters = gridFilters.get(grid.node) ?? []) => {
+    if (sort && (!grid.columns.some(column => column.fieldId === sort.fieldId && column.sortable) || !['asc', 'desc'].includes(sort.direction))) throw new Error('This column cannot be sorted.');
+    for (const filter of filters) { const definition = grid.filters?.find(item => item.enabled && item.fieldId === filter.fieldId); const actual = gridSchemaTypes.get(grid.node)?.get(filter.fieldId); if (!definition || typeof filter.value !== (definition.type === 'boolean' ? 'boolean' : 'string') || (definition.type === 'boolean' ? actual !== 'boolean' : !['string', 'text'].includes(actual ?? ''))) throw new Error('The configured filter field is unavailable.'); }
+    const resolved = gridColumns.get(grid.node);
+    const loads = (m.onLoad ?? []).filter(action => action.kind === 'service' && action.reference === 'dataset.read' && !action.filter && action.resultState === grid.resultState && action.input && typeof action.input === 'object' && 'literal' in action.input && (action.input.literal as any)?.datasetId === grid.datasetId);
+    if (!resolved || loads.length !== 1) throw new Error('The saved Grid query is unavailable.');
+    const action = loads[0] as Extract<Action, { kind: 'service' }>;
+    const base = (action.input as { literal: Record<string, unknown> }).literal;
+    const fields = grid.columns.map((column, index) => ({ fieldId: column.fieldId, key: resolved[index]!.key }));
+    return { node: grid.node, datasetId: grid.datasetId, ...(sort ? { fieldId: sort.fieldId, direction: sort.direction } : {}), filters, query: gridQuery(base, fields, { sort, filters }) };
+  };
+  const applyGridSort = async (grid: NonNullable<ArtifactMetadata['dataGrids']>[number], sort?: { fieldId: string; direction: 'asc' | 'desc' }, filters = gridFilters.get(grid.node) ?? []) => {
+    try {
+      const service = options.services?.['dataset.gridQuery'];
+      if (!service) throw new Error('Protected Grid sorting is unavailable.');
+      const input = sortedGridInput(grid, sort, filters);
+      const generation = (requestGenerations.get(grid.resultState) ?? 0) + 1;
+      requestGenerations.set(grid.resultState, generation);
+      const result = await service(input);
+      if (disposed || requestGenerations.get(grid.resultState) !== generation) return;
+      if (!Array.isArray(result)) throw new Error('The protected query returned an invalid result.');
+      state[grid.resultState] = { loading: false, empty: !result.length, error: false, denied: false, rows: result, result };
+      if (sort) gridSorts.set(grid.node, sort); gridFilters.set(grid.node, filters); actionError = undefined; repaint();
+    } catch (error) { if (!disposed) report(error); }
+  };
   const setState = (name: string, value: unknown) => { if (!Object.hasOwn(state, name)) throw new Error(`Unknown local state: ${name}.`); requestGenerations.set(name, (requestGenerations.get(name) ?? 0) + 1); state[name] = value; repaint(); };
   const actions = async (items: Action[], current: Record<string, unknown>, event?: Event) => {
     actionError = undefined; paintActionError();
     try {
       for (const item of items) {
         if (disposed) return;
-        if (item.kind === 'form-submit' || item.kind === 'form-reset') {
+        if (item.kind === 'form-load-record') {
+          const origin = event?.currentTarget;
+          if (!(origin instanceof HTMLElement) || origin.localName !== 'uib-data-grid' || event?.type !== 'uib-record-select') throw new Error('Select a record from a configured Data Grid.');
+          const grid = m.dataGrids?.find(entry => entry.node === origin.dataset.uipNode);
+          const identity = (event as CustomEvent).detail?.identity;
+          const key = origin.getAttribute('selection-key');
+          const query = grid && state[grid.resultState] as { rows?: unknown[] } | undefined;
+          if (!grid || !key || ['__proto__', 'prototype', 'constructor'].includes(key) || typeof identity !== 'string' || !identity || !Array.isArray(query?.rows) || !query.rows.some(row => row && typeof row === 'object' && Object.hasOwn(row, key) && (row as Record<string, unknown>)[key] === identity)) throw new Error('The selected record is no longer available.');
+          const candidates = [...nested.values()].filter(instance => instance.host.dataset.uipNode === item.target && instance.selectFormRecord);
+          if (candidates.length !== 1) throw new Error('The target Form is unavailable or ambiguous.');
+          if (await candidates[0].selectFormRecord!(grid.datasetId, identity)) selectedGridRecords.set(grid.node, identity);
+        }
+        else if (item.kind === 'form-submit' || item.kind === 'form-reset') {
           const candidates = [...nested.values()].filter(instance => instance.host.dataset.uipNode === item.target && instance.formAction);
           if (candidates.length !== 1) throw new Error('The target Form is unavailable or ambiguous.');
           candidates[0].formAction!(item.kind);
@@ -174,7 +219,9 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
           if (target) { requestGenerations.set(target, generation); state[target] = { loading: true, empty: false, error: false, denied: false, rows: [] }; repaint(); }
           const active = () => !disposed && (!target || requestGenerations.get(target) === generation);
           try {
-            const result = await service(input);
+            const sorted = item.reference === 'dataset.read' && target ? (m.dataGrids ?? []).filter(grid => grid.resultState === target && (gridSorts.has(grid.node) || (gridFilters.get(grid.node)?.length ?? 0) > 0)) : [];
+            const gridService = options.services?.['dataset.gridQuery'];
+            const result = sorted.length === 1 && gridService ? await gridService(sortedGridInput(sorted[0]!, gridSorts.get(sorted[0]!.node))) : await service(input);
             if (!active()) return;
             if (target) {
               if (!Array.isArray(result)) throw new Error('The protected query returned an invalid result.');
@@ -228,7 +275,8 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
     } catch (error) { report(error); }
   };
   const template = document.createElement('template'); template.innerHTML = artifact.source;
-  const formRuntime = m.form ? attachFormRuntime(m, root, state, options, () => inputs, () => render(), emit) : undefined;
+  const formSelectionListeners = new Set<(datasetId: string, recordId: string) => void>();
+  const formRuntime = m.form ? attachFormRuntime(m, root, state, options, () => inputs, () => render(), emit, (datasetId, recordId) => { for (const listener of formSelectionListeners) listener(datasetId, recordId); }) : undefined;
   for (const child of options.slots ?? []) host.append(child);
   const listeners = new Set(['click', 'dblclick', 'input', 'change', 'submit', 'reset', 'keydown', 'keyup', 'keypress', 'focusin', 'focusout', 'pointerdown', 'pointerup', 'pointermove', 'mousedown', 'mouseup', 'mousemove', 'touchstart', 'touchend', 'contextmenu', ...(m.events ?? []).map(e => e.event), ...options.packages.flatMap(p => [...Object.keys(p.definition?.runtime.events ?? {}), ...(p.events ?? [])])]);
   // Public emissions originate on the host; internal events end at this artifact boundary.
@@ -247,6 +295,7 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
     const used = new Set<string>();
     const process = (element: Element, current: Record<string, unknown>, prefix: string, repeating = false): Node[] => {
       const id = element.getAttribute('data-uip-node') ?? '';
+      let gridToolbar: HTMLElement | undefined;
       const override = resolveMode(m, inputs.mode)[id];
       if (override && !m.form?.fields.some(f => f.node === id)) {
         if (override.visible !== undefined) (element as HTMLElement).hidden = !override.visible;
@@ -302,7 +351,9 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
         if (component) {
           const key = `${prefix}/${id}`; used.add(key);
           let instance = nested.get(key);
-          if (!instance) { instance = mountVisualArtifact(component, { ...options, inputs: publicInputs, slots: [...element.childNodes], sources: undefined, presentationCss: undefined, regions: undefined, sharedScope: undefined, regionScope: undefined }); nested.set(key, instance); }
+          if (!instance) { instance = mountVisualArtifact(component, { ...options, inputs: publicInputs, slots: [...element.childNodes], sources: undefined, presentationCss: undefined, regions: undefined, sharedScope: undefined, regionScope: undefined }); nested.set(key, instance);
+            instance.onFormSelection?.((datasetId, recordId) => { let changed = false; for (const grid of m.dataGrids ?? []) if (grid.datasetId === datasetId && m.events?.some(event => event.node === grid.node && event.event === 'uib-record-select' && event.actions.some(action => action.kind === 'form-load-record' && action.target === id))) { if (selectedGridRecords.get(grid.node) !== recordId) { selectedGridRecords.set(grid.node, recordId); changed = true; } } if (changed && !disposed) repaint(); });
+          }
           else { instance.update(publicInputs); instance.host.replaceChildren(...element.childNodes); }
           output = instance.host;
           if (element.hasAttribute('slot')) output.slot = element.getAttribute('slot')!;
@@ -336,6 +387,42 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
             }
           }
           for (const binding of bindings.filter(b => b.target.startsWith('property:'))) (output as unknown as Record<string, unknown>)[binding.target.slice(9)] = evaluate(binding.value, current);
+          const grid = m.dataGrids?.find(item => item.node === id);
+          if (componentId === '@ui-base/ui:uib-data-grid' && grid) {
+            const table = output as HTMLElement & { rows: unknown[]; columns: Array<{ key: string; label: string }> };
+            const resolved = gridColumns.get(id), queryState = state[grid.resultState] as { rows?: unknown[]; loading?: boolean } | undefined;
+            table.columns = resolved?.map((column, index) => ({ ...column, fieldId: grid.columns[index]!.fieldId, sortable: grid.columns[index]!.sortable === true })) ?? [];
+            table.rows = resolved && Array.isArray(queryState?.rows) ? queryState.rows : [];
+            const applied = gridSorts.get(id);
+            if (applied) { table.setAttribute('sort-field', applied.fieldId); table.setAttribute('sort-direction', applied.direction); }
+            table.addEventListener('uib-sort-request', event => { const detail = (event as CustomEvent).detail; void applyGridSort(grid, { fieldId: detail?.fieldId, direction: detail?.direction }); });
+            const selected = selectedGridRecords.get(id);
+            if (selected) table.setAttribute('selected-identity', selected); else table.removeAttribute('selected-identity');
+            table.toggleAttribute('loading', resolved === undefined || queryState?.loading === true);
+            if (resolved === null) table.setAttribute('empty-label', 'Dataset fields are unavailable or access was denied.');
+            const configured = (grid.filters ?? []).filter(filter => filter.enabled);
+            if (configured.length) {
+              gridToolbar = gridFilterBars.get(id);
+              if (!gridToolbar) {
+                gridToolbar = document.createElement('div'); gridToolbar.setAttribute('aria-label', 'Grid filters');
+                for (const filter of configured) {
+                  const control = document.createElement(filter.type === 'boolean' ? 'uib-forms-select' : 'uib-forms-textbox') as HTMLElement & { value: string };
+                  control.setAttribute('label', filter.label);
+                  if (filter.type === 'boolean') control.setAttribute('option-items', JSON.stringify([{ value: '', label: 'All' }, { value: 'true', label: 'True' }, { value: 'false', label: 'False' }]));
+                  const active = gridFilters.has(id) ? gridFilters.get(id)!.find(item => item.fieldId === filter.fieldId)?.value : filter.defaultValue;
+                  if (active !== undefined) control.setAttribute('value', String(active));
+                  control.addEventListener(`${control.localName}-change`, () => {
+                    const value = control.value, next = (gridFilters.get(id) ?? []).filter(item => item.fieldId !== filter.fieldId);
+                    if (value !== '') next.push({ fieldId: filter.fieldId, value: filter.type === 'boolean' ? value === 'true' : value });
+                    void applyGridSort(grid, gridSorts.get(id), next);
+                  });
+                  gridToolbar.append(control);
+                  const clear = document.createElement('uib-action-button'); clear.textContent = `Clear ${filter.label}`; clear.addEventListener('click', () => { gridFilterBars.delete(id); void applyGridSort(grid, gridSorts.get(id), (gridFilters.get(id) ?? []).filter(item => item.fieldId !== filter.fieldId)); }); gridToolbar.append(clear);
+                }
+                const clearAll = document.createElement('uib-action-button'); clearAll.textContent = 'Clear filters'; clearAll.addEventListener('click', () => { gridFilterBars.delete(id); void applyGridSort(grid, gridSorts.get(id), []); }); gridToolbar.append(clearAll); gridFilterBars.set(id, gridToolbar);
+              }
+            }
+          }
         }
       }
       for (const binding of m.events?.filter(e => e.node === id) ?? []) {
@@ -350,7 +437,7 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
         output.addEventListener(binding.event, listener);
         boundEvents.set(output, [...(boundEvents.get(output) ?? []), { name: binding.event, listener }]);
       }
-      return [output];
+      return gridToolbar ? [gridToolbar, output] : [output];
     };
     const fragment = template.content.cloneNode(true) as DocumentFragment;
     for (const child of [...fragment.children]) { const projected = process(child, scope(), 'root'); if (projected.length !== 1 || projected[0] !== child) child.replaceWith(...projected); }
@@ -370,6 +457,14 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
     for (const [key, instance] of nested) if (!used.has(key)) { instance.destroy(); nested.delete(key); }
   }
   render();
+  for (const grid of m.dataGrids ?? []) {
+    const schema = options.services?.['dataset.schema'];
+    if (!schema) { gridColumns.set(grid.node, null); continue; }
+    void Promise.resolve().then(() => schema({ datasetId: grid.datasetId, node: grid.node, fieldIds: grid.columns.map(column => column.fieldId), ...((grid.filters ?? []).some(filter => filter.enabled) ? { includeTypes: true } : {}) })).then(value => {
+      if (!disposed) { const schema = value as import('./dataset-grid.js').DatasetGridSchema; gridColumns.set(grid.node, resolveDatasetGridColumns(grid.datasetId, grid.columns, schema, options.fieldAuthorization?.[grid.datasetId])); gridSchemaTypes.set(grid.node, new Map(schema.fields.map(field => [field.id, field.type ?? '']))); const defaults = (grid.filters ?? []).filter(filter => filter.enabled && filter.defaultValue !== undefined).map(filter => ({ fieldId: filter.fieldId, value: filter.defaultValue! })); if (grid.defaultSort || defaults.length) void applyGridSort(grid, grid.defaultSort, defaults); }
+    }).catch(() => { if (!disposed) gridColumns.set(grid.node, null); }).finally(() => { if (!disposed) repaint(); });
+  }
+  if ((m.dataGrids ?? []).some(grid => gridColumns.get(grid.node) === null)) render();
   options.sharedScope?.subscribers.add(render);
   const initialize = !options.sharedScope?.initialized;
   if (options.sharedScope) options.sharedScope.initialized = true;
@@ -378,7 +473,7 @@ export function mountVisualArtifact(artifact: RuntimeArtifact, options: RuntimeO
     if (service) void Promise.resolve(service(undefined)).then(value => { if (!disposed) { data[name] = value; repaint(); } }).catch(report);
   }
   if (initialize && m.onLoad?.length) void actions(m.onLoad, scope());
-  return { host, root, state, ...(m.form ? { formAction(kind: 'form-submit' | 'form-reset') {
+  return { host, root, state, ...(m.form ? { onFormSelection(listener: (datasetId: string, recordId: string) => void) { formSelectionListeners.add(listener); }, selectFormRecord(datasetId: string, recordId: string) { return formRuntime!.selectRecord(datasetId, recordId); }, formAction(kind: 'form-submit' | 'form-reset') {
     if (kind === 'form-submit') { const target = root.querySelector<HTMLElement>(`[data-uip-node="${m.form!.node}"]`); const submit = target?.shadowRoot?.querySelector<HTMLElement>('[part="submit"]'); if (!submit || target?.hasAttribute('disabled')) throw new Error('The Form cannot be submitted now.'); submit.click(); }
     else { const reset = root.querySelector<HTMLElement>('[data-uip-form-reset]'); if (!reset || reset.hasAttribute('disabled')) throw new Error('The Form cannot be reset now.'); reset.click(); }
   }} : {}), update(next) { inputs = validateInputs(next); render(); }, destroy() { disposed = true; releaseFragmentFocus?.(); view.cancelAnimationFrame(fragmentFrame); root.removeEventListener('click', fragmentClick); view.removeEventListener('hashchange', scheduleFragment); view.removeEventListener('popstate', scheduleFragment); options.sharedScope?.subscribers.delete(render); formRuntime?.destroy(); nested.forEach(instance => instance.destroy()); nested.clear(); for (const [element, bindings] of boundEvents) for (const binding of bindings) element.removeEventListener(binding.name, binding.listener); boundEvents.clear(); host.remove(); } };

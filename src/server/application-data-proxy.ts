@@ -26,8 +26,9 @@ export function createApplicationDataProxy(config: ApplicationDataProxyConfig) {
   return async (request: IncomingMessage, response: ServerResponse): Promise<boolean> => {
     const url = new URL(request.url ?? '/', 'http://localhost');
     const eligibility = url.pathname === '/api/application-data/record-eligibility';
-    if (!eligibility && !['/api/application-data/queries', '/api/application-data/operations', '/api/application-data/workflows'].includes(url.pathname)) return false;
-    if (eligibility) response.setHeader('cache-control', 'no-store');
+    const schema = url.pathname === '/api/application-data/schema';
+    if (!eligibility && !schema && !['/api/application-data/queries', '/api/application-data/operations', '/api/application-data/workflows'].includes(url.pathname)) return false;
+    if (eligibility || schema) response.setHeader('cache-control', 'no-store');
     if (eligibility && !config.v1Identity) { response.writeHead(404).end(); return true; }
     if (config.environment !== 'development' || !config.enabled) { response.writeHead(404).end(); return true; }
     if (!target && !config.selectTarget) { response.writeHead(503, { 'content-type': 'application/json' }).end(JSON.stringify({ code: 'APPLICATION_DATA_UNAVAILABLE' })); return true; }
@@ -47,10 +48,10 @@ export function createApplicationDataProxy(config: ApplicationDataProxyConfig) {
       const chunks: Buffer[] = []; let size = 0;
       for await (const chunk of request) {
         const bytes = Buffer.from(chunk); size += bytes.length;
-        if (size > (eligibility ? 8192 : 1_000_000)) throw new Error('REQUEST_TOO_LARGE');
+        if (size > (eligibility || schema ? 8192 : 1_000_000)) throw new Error('REQUEST_TOO_LARGE');
         chunks.push(bytes);
       }
-      const path = eligibility ? '/record-eligibility' : url.pathname.endsWith('/queries') ? '/queries' : url.pathname.endsWith('/workflows') ? '/workflows' : '/operations';
+      const path = eligibility ? '/record-eligibility' : schema ? '/schema' : url.pathname.endsWith('/queries') ? '/queries' : url.pathname.endsWith('/workflows') ? '/workflows' : '/operations';
       const body = Buffer.concat(chunks);
       const intent = config.selectTarget || config.prepareIntent || config.admitIntent ? JSON.parse(body.toString('utf8')) : undefined;
       if (config.admitIntent && !await config.admitIntent(path, intent)) {
@@ -75,11 +76,11 @@ export function createApplicationDataProxy(config: ApplicationDataProxyConfig) {
         authorization = `Bearer v1.${payload}.${mac}`;
       }
       const intentBytes = config.prepareIntent ? Buffer.from(JSON.stringify(config.prepareIntent(path, intent))) : body;
-      const upstream = await fetch(new URL(path, destination), { method: 'POST', ...(eligibility ? { redirect: 'error' as const } : {}),
+      const upstream = await fetch(new URL(path, destination), { method: 'POST', ...(eligibility || schema ? { redirect: 'error' as const } : {}),
         // Writes can run after-commit automation before returning, just like explicit Workflows.
-        headers: { authorization: authorization!, 'content-type': 'application/json' }, body: intentBytes, signal: AbortSignal.timeout(eligibility || path === '/queries' ? 15_000 : 90_000) });
+        headers: { authorization: authorization!, 'content-type': 'application/json' }, body: intentBytes, signal: AbortSignal.timeout(eligibility || schema || path === '/queries' ? 15_000 : 90_000) });
       const bytes = Buffer.from(await upstream.arrayBuffer());
-      if (bytes.length > 1_000_000 || ![200, 401, 403, 404, ...(eligibility ? [503] : [])].includes(upstream.status)) throw new Error('UPSTREAM_UNAVAILABLE');
+      if (bytes.length > 1_000_000 || ![200, 401, 403, 404, ...(eligibility || schema ? [503] : [])].includes(upstream.status)) throw new Error('UPSTREAM_UNAVAILABLE');
       if (path === '/operations' && upstream.status === 200) {
         const result = JSON.parse(bytes.toString('utf8'));
         if (result.committed === true && result.success === false) {

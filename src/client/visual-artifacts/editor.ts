@@ -665,9 +665,20 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     const node = selectedSourceNode(parsed);
     inspector.innerHTML = '';
     const definitionId = node?.attributes['data-uip-component'];
-    if (!organized && definitionId && workspace.components.some(component => component.metadata?.componentId === definitionId) && options.onDefinition) {
-      const edit = document.createElement('button'); edit.textContent = 'Edit Definition';
-      edit.onclick = () => options.onDefinition!(definitionId); inspector.append(edit);
+    const sharedDefinition = definitionId && workspace.components.find(component => component.metadata?.componentId === definitionId);
+    if (definitionId && sharedDefinition && options.onDefinition) {
+      const edit = document.createElement('button');
+      edit.type = 'button';
+      const isForm = sharedDefinition.metadata?.capabilities?.includes('form') || !!sharedDefinition.metadata?.form;
+      edit.textContent = organized ? (isForm ? 'Edit shared Form' : 'Edit shared Component') : 'Edit Definition';
+      edit.title = 'Open the shared definition; changes affect every use.';
+      edit.onclick = () => options.onDefinition!(definitionId);
+      inspector.append(edit);
+      if (organized) {
+        const note = document.createElement('p');
+        note.textContent = 'Settings below apply to this instance. Editing the shared definition affects every use.';
+        inspector.append(note);
+      }
     }
     if (!node) { renderPageProperties(inspector); return; }
     if (node.manual || selection.nodeId.startsWith('manual:')) {
@@ -942,8 +953,15 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     const parentPackage = workspace.packages.find(item => item.id === ancestor?.attributes['data-uip-component']);
     const slots = component?.metadata?.public?.slots ?? pkg?.definition?.runtime.slots.map(slot => slot.name) ?? pkg?.slots;
     const parentSlots = parentComponent?.metadata?.public?.slots ?? parentPackage?.definition?.runtime.slots.map(slot => slot.name) ?? parentPackage?.slots;
+    let repeatAncestor = node.parent;
+    const repeaters = workingMetadata().repeaters ?? [];
+    while (repeatAncestor && !repeaters.some(item => item.node === repeatAncestor!.id)) repeatAncestor = repeatAncestor.parent;
+    const enclosingRepeater = repeaters.find(item => item.node === repeatAncestor?.id);
+    const resultState = typeof enclosingRepeater?.collection === 'string' ? /^local\.([A-Za-z]\w*)\.rows$/.exec(enclosingRepeater.collection)?.[1] : undefined;
     compositionAuthoring(inspector, {
       metadata: workingMetadata(), node: selection.nodeId, change: changeMetadata, slots,
+      dataGrid: definitionId === '@ui-base/ui:uib-data-grid',
+      ...(enclosingRepeater && resultState ? { repeatScope: { item: enclosingRepeater.item, resultState } } : {}),
       draft: actionDrafts.get(selection.nodeId) ?? (() => { const draft = {}; actionDrafts.set(selection.nodeId, draft); return draft; })(), refresh: () => { if (active && !disposed) renderInspector(); },
       bindingTargets: component ? Object.keys(contracts).map(key => `property:${key}`) : pkg?.definition ? Object.keys(contracts).filter(key => contracts[key] && pkg.definition!.builder.settings[key].binding?.kind !== 'event').map(key => `setting:${key}`) : pkg ? [...new Set([...(pkg.attributes ?? []), ...Object.keys(contracts)])].map(key => `attribute:${key}`) : ['text', 'attribute:href', 'attribute:aria-label', 'property:disabled'],
       fieldBindingTargets: component ? Object.keys(contracts).filter(key => contracts[key]?.type === 'string').map(key => `property:${key}`) : pkg?.definition ? Object.keys(contracts).filter(key => contracts[key]?.type === 'string' && pkg.definition!.builder.settings[key].binding?.kind !== 'event').map(key => `setting:${key}`) : pkg ? [] : ['text', 'attribute:aria-label'],
