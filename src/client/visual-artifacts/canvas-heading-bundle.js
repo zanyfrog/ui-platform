@@ -423,7 +423,7 @@
 
   // node_modules/@ui-base/ui/src/content/uib-heading.js
   var styles = `
-:host{--uib-heading-level-size:4.7rem;--uib-heading-compact-level-size:2.7rem;--uib-heading-large-level-size:5.4rem;display:block;color:var(--uib-heading-color,var(--uib-heading-headline-color,var(--uib-color-ink,#13294b)));font-family:var(--uib-font-family-sans,Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);text-align:var(--uib-heading-align,start)}:host([level="2"]){--uib-heading-level-size:3.7rem;--uib-heading-compact-level-size:2.35rem;--uib-heading-large-level-size:4.55rem}:host([level="3"]){--uib-heading-level-size:3rem;--uib-heading-compact-level-size:2rem;--uib-heading-large-level-size:3.75rem}:host([level="4"]){--uib-heading-level-size:2.35rem;--uib-heading-compact-level-size:1.7rem;--uib-heading-large-level-size:3rem}:host([level="5"]){--uib-heading-level-size:1.85rem;--uib-heading-compact-level-size:1.45rem;--uib-heading-large-level-size:2.4rem}:host([level="6"]){--uib-heading-level-size:1.45rem;--uib-heading-compact-level-size:1.22rem;--uib-heading-large-level-size:1.9rem}.heading{margin:0;color:var(--uib-heading-color,var(--uib-heading-headline-color,currentColor));font-size:var(--uib-heading-size,var(--uib-heading-level-size));line-height:var(--uib-heading-line-height,.95);letter-spacing:var(--uib-heading-letter-spacing,0);font-weight:var(--uib-heading-weight,900)}:host([size="compact"]) .heading{font-size:var(--uib-heading-size,var(--uib-heading-compact-level-size))}:host([size="large"]) .heading{font-size:var(--uib-heading-size,var(--uib-heading-large-level-size))}:host([align="center"]){text-align:center}:host([align="end"]){text-align:end}
+:host{--uib-heading-level-size:4.7rem;--uib-heading-compact-level-size:2.7rem;--uib-heading-large-level-size:5.4rem;display:block;color:var(--uib-heading-color,var(--uib-heading-headline-color,var(--uib-color-ink,#13294b)));font-family:var(--uib-font-family-sans,Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);text-align:var(--uib-heading-align,start)}:host([level="2"]){--uib-heading-level-size:3.7rem;--uib-heading-compact-level-size:2.35rem;--uib-heading-large-level-size:4.55rem}:host([level="3"]){--uib-heading-level-size:3rem;--uib-heading-compact-level-size:2rem;--uib-heading-large-level-size:3.75rem}:host([level="4"]){--uib-heading-level-size:2.35rem;--uib-heading-compact-level-size:1.7rem;--uib-heading-large-level-size:3rem}:host([level="5"]){--uib-heading-level-size:1.85rem;--uib-heading-compact-level-size:1.45rem;--uib-heading-large-level-size:2.4rem}:host([level="6"]){--uib-heading-level-size:1.45rem;--uib-heading-compact-level-size:1.22rem;--uib-heading-large-level-size:1.9rem}.heading{margin:0;overflow-wrap:anywhere;color:var(--uib-heading-color,var(--uib-heading-headline-color,currentColor));font-size:var(--uib-heading-size,clamp(1rem,8vw,var(--uib-heading-level-size)));line-height:var(--uib-heading-line-height,1.15);letter-spacing:var(--uib-heading-letter-spacing,0);font-weight:var(--uib-heading-weight,900)}:host([size="compact"]) .heading{font-size:var(--uib-heading-size,clamp(1rem,8vw,var(--uib-heading-compact-level-size)))}:host([size="large"]) .heading{font-size:var(--uib-heading-size,clamp(1rem,8vw,var(--uib-heading-large-level-size)))}:host([align="center"]){text-align:center}:host([align="end"]){text-align:end}
 `;
   function safeLevel(value) {
     const parsed = Number.parseInt(value, 10);
@@ -1365,26 +1365,32 @@
     }
     render() {
       const root = this.shadowRoot;
-      root.replaceChildren();
-      const style = document.createElement("style");
+      let style = root.querySelector("style");
+      if (!style) {
+        style = document.createElement("style");
+        root.append(style);
+      }
       style.textContent = ":host{display:block;font-family:var(--uib-font-family-sans,system-ui);color:var(--uib-color-ink,#13294b)}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;text-align:left}th,td{padding:.65rem;border-bottom:1px solid var(--uib-color-border,#d9e0ea)}th{background:var(--uib-color-surface-soft,#f8fbff)}tr[aria-selected=true]{background:var(--uib-color-surface-selected,#e5efff)}[role=status]{padding:.75rem}";
-      root.append(style);
+      let wrap = root.querySelector(".scroll");
+      if (!wrap) {
+        wrap = document.createElement("div");
+        wrap.className = "scroll";
+        root.append(wrap);
+      }
       if (this.hasAttribute("loading")) {
         const status = document.createElement("div");
         status.setAttribute("role", "status");
         status.textContent = "Loading records\u2026";
-        root.append(status);
+        wrap.replaceChildren(status);
         return;
       }
       if (!this._columns.length) {
         const status = document.createElement("div");
         status.setAttribute("role", "status");
         status.textContent = this._rows.length ? "No columns configured." : this.getAttribute("empty-label") || "No records found.";
-        root.append(status);
+        wrap.replaceChildren(status);
         return;
       }
-      const wrap = document.createElement("div");
-      wrap.className = "scroll";
       const table = document.createElement("table");
       table.setAttribute("aria-label", this.getAttribute("label") || "Records");
       const head = table.createTHead().insertRow();
@@ -1440,8 +1446,7 @@
           td.textContent = value == null ? "" : String(value);
         }
       }
-      wrap.append(table);
-      root.append(wrap);
+      wrap.replaceChildren(table);
     }
   };
   defineUiBaseElement("uib-data-grid", UibDataGrid);
@@ -1705,6 +1710,15 @@ uib-label{display:inline-flex;max-width:100%;font-family:var(--uib-font-family-s
       if (name === "value") this._value = newValue || "";
       if (this.isConnected) {
         this._updateFormValue();
+        if (name === "hidden") return;
+        const control = this.shadowRoot?.querySelector(".uib-control");
+        if (control && (name === "disabled" || name === "readonly")) {
+          control.toggleAttribute(name, newValue !== null);
+          const parts = ["control", this.invalid ? "control-invalid" : "", this.disabled || this.readonly ? "control-disabled" : ""].filter(Boolean);
+          control.setAttribute("part", parts.join(" "));
+          return;
+        }
+        if (control && name === "value" && control.value === this.value) return;
         this.render();
       }
     }
@@ -4926,493 +4940,6 @@ summary.instruction__summary::-webkit-details-marker{display:none}
     cssVariables: componentApi.cssVariables.map((item2) => item2.name)
   }));
 
-  // ../ui-base/packages/ui-base-ui/src/content/uib-eyebrow.js
-  var styles20 = `
-:host{display:inline-block;color:var(--uib-eyebrow-color,var(--uib-color-primary,#174a8b));font-family:var(--uib-font-family-sans,Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);font-size:var(--uib-eyebrow-size,.8rem);font-weight:var(--uib-eyebrow-weight,900);letter-spacing:var(--uib-eyebrow-spacing,.08em);line-height:1.2;text-transform:uppercase}.eyebrow{margin:0}
-`;
-  var UibEyebrow2 = class extends HTMLElement {
-    static get observedAttributes() {
-      return ["text"];
-    }
-    constructor() {
-      super();
-      this.attachShadow({ mode: "open" });
-    }
-    connectedCallback() {
-      this.render();
-    }
-    attributeChangedCallback() {
-      if (this.isConnected) this.render();
-    }
-    render() {
-      const text = this.getAttribute("text") || this.textContent.trim();
-      this.shadowRoot.innerHTML = `<style> ` + styles20 + ` </style><p class="eyebrow" part="eyebrow"><slot> ` + escapeHtml(text) + ` </slot></p>`;
-    }
-  };
-  defineUiBaseElement("uib-eyebrow", UibEyebrow2);
-
-  // ../ui-base/packages/ui-base-ui/src/content/uib-heading.js
-  var styles21 = `
-:host{--uib-heading-level-size:4.7rem;--uib-heading-compact-level-size:2.7rem;--uib-heading-large-level-size:5.4rem;display:block;color:var(--uib-heading-color,var(--uib-heading-headline-color,var(--uib-color-ink,#13294b)));font-family:var(--uib-font-family-sans,Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);text-align:var(--uib-heading-align,start)}:host([level="2"]){--uib-heading-level-size:3.7rem;--uib-heading-compact-level-size:2.35rem;--uib-heading-large-level-size:4.55rem}:host([level="3"]){--uib-heading-level-size:3rem;--uib-heading-compact-level-size:2rem;--uib-heading-large-level-size:3.75rem}:host([level="4"]){--uib-heading-level-size:2.35rem;--uib-heading-compact-level-size:1.7rem;--uib-heading-large-level-size:3rem}:host([level="5"]){--uib-heading-level-size:1.85rem;--uib-heading-compact-level-size:1.45rem;--uib-heading-large-level-size:2.4rem}:host([level="6"]){--uib-heading-level-size:1.45rem;--uib-heading-compact-level-size:1.22rem;--uib-heading-large-level-size:1.9rem}.heading{margin:0;color:var(--uib-heading-color,var(--uib-heading-headline-color,currentColor));font-size:var(--uib-heading-size,var(--uib-heading-level-size));line-height:var(--uib-heading-line-height,.95);letter-spacing:var(--uib-heading-letter-spacing,0);font-weight:var(--uib-heading-weight,900)}:host([size="compact"]) .heading{font-size:var(--uib-heading-size,var(--uib-heading-compact-level-size))}:host([size="large"]) .heading{font-size:var(--uib-heading-size,var(--uib-heading-large-level-size))}:host([align="center"]){text-align:center}:host([align="end"]){text-align:end}
-`;
-  function safeLevel2(value) {
-    const parsed = Number.parseInt(value, 10);
-    return Number.isInteger(parsed) && parsed >= 1 && parsed <= 6 ? parsed : 1;
-  }
-  var UibHeading2 = class extends HTMLElement {
-    static get observedAttributes() {
-      return ["text", "heading", "level", "size", "align"];
-    }
-    constructor() {
-      super();
-      this.attachShadow({ mode: "open" });
-    }
-    connectedCallback() {
-      this.render();
-    }
-    attributeChangedCallback() {
-      if (this.isConnected) this.render();
-    }
-    render() {
-      const text = this.getAttribute("text") || this.getAttribute("heading") || "";
-      const level = safeLevel2(this.getAttribute("level"));
-      const tag = `h${level}`;
-      this.shadowRoot.innerHTML = `<style> ` + styles21 + ` </style><` + tag + ` class="heading" part="heading"><slot>` + escapeHtml(text) + `</slot></` + tag + `>`;
-    }
-  };
-  defineUiBaseElement("uib-heading", UibHeading2);
-
-  // ../ui-base/packages/ui-base-ui/src/content/uib-heading-block.js
-  var styles22 = `
-:host{display:block;color:var(--uib-heading-color,var(--uib-color-ink,#13294b));font-family:var(--uib-font-family-sans,Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif)}.block{display:grid;gap:var(--uib-heading-gap,.65rem);text-align:var(--uib-heading-align,start)}.subheadline{margin:0;max-width:var(--uib-heading-subheadline-width,62ch);color:var(--uib-heading-subheadline-color,var(--uib-color-muted,#40516f));font-size:var(--uib-heading-subheadline-size,1.08rem);line-height:1.6;font-weight:600}.body{margin:0;max-width:var(--uib-heading-body-width,68ch);color:var(--uib-heading-body-color,var(--uib-color-muted,#40516f));line-height:1.6}:host([align="center"]) .block{align-items:center;text-align:center}.eyebrow-slot{display:block;margin:0 0 .15rem}
-`;
-  var UibHeadingBlock2 = class extends HTMLElement {
-    static get observedAttributes() {
-      return ["eyebrow", "headline", "subheadline", "body", "level", "size", "align"];
-    }
-    constructor() {
-      super();
-      this.attachShadow({ mode: "open" });
-    }
-    connectedCallback() {
-      this.render();
-    }
-    attributeChangedCallback() {
-      if (this.isConnected) this.render();
-    }
-    render() {
-      const eyebrow = this.getAttribute("eyebrow") || "";
-      const headline = this.getAttribute("headline") || "";
-      const subheadline = this.getAttribute("subheadline") || this.getAttribute("subtitle") || "";
-      const body = this.getAttribute("body") || "";
-      const level = this.getAttribute("level") || "";
-      const size = this.getAttribute("size") || "";
-      const align = this.getAttribute("align") || "";
-      this.shadowRoot.innerHTML = `<style> ` + styles22 + ` </style><div class="block" part="block"> ` + (eyebrow ? `<span class="eyebrow-slot"><uib-eyebrow text="${escapeHtml(eyebrow)}"></uib-eyebrow></span>` : "") + `<uib-heading level="${escapeHtml(level)}" size="${escapeHtml(size)}" align="${escapeHtml(align)}" exportparts="heading: headline"><slot name="headline">${escapeHtml(headline)}</slot></uib-heading> ` + (subheadline ? `<p class="subheadline" part="subheadline"><slot name="subheadline">${escapeHtml(subheadline)}</slot></p>` : "") + ` ` + (body ? `<p class="body" part="body"><slot name="body">${escapeHtml(body)}</slot></p>` : "") + ` </div>`;
-    }
-  };
-  defineUiBaseElement("uib-heading-block", UibHeadingBlock2);
-
-  // ../ui-base/packages/ui-base-ui/src/actions/uib-action-button.js
-  var FALSE_VALUES3 = /* @__PURE__ */ new Set(["false", "0", "no", "off"]);
-  var styles23 = `
-:host{display:inline-flex;font-family:var(--uib-font-family-sans,Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif)}*,*::before,*::after{box-sizing:border-box}.button{display:inline-flex;align-items:center;justify-content:center;gap:.45rem;min-height:var(--uib-action-min-height,2.9rem);padding:var(--uib-action-padding,.78rem 1.08rem);border:1px solid var(--uib-action-border,rgba(19,41,75,.18));border-radius:var(--uib-action-radius,999px);background:var(--uib-action-bg,#fff);color:var(--uib-action-color,var(--uib-color-ink,#13294b));box-shadow:var(--uib-action-shadow,0 12px 24px rgba(10,31,68,.1));cursor:pointer;font:inherit;font-weight:var(--uib-action-font-weight,900);line-height:1.1;text-decoration:none;transition:transform 140ms ease,box-shadow 140ms ease,background-color 140ms ease,border-color 140ms ease,color 140ms ease}.button:hover:not([aria-disabled="true"]){transform:translateY(-1px);box-shadow:var(--uib-action-shadow-hover,0 16px 30px rgba(10,31,68,.14))}.button:focus-visible{outline:none;box-shadow:var(--uib-focus-ring,0 0 0 4px rgba(23,74,139,.25)),var(--uib-action-shadow,0 12px 24px rgba(10,31,68,.1))}.button[aria-disabled="true"]{cursor:not-allowed;opacity:.55;transform:none}.button--primary{--uib-action-bg:var(--uib-color-primary,#174a8b);--uib-action-color:var(--uib-color-primary-contrast,#fff);--uib-action-border:var(--uib-color-primary,#174a8b)}.button--secondary{--uib-action-bg:var(--uib-color-surface,#fff);--uib-action-color:var(--uib-color-ink,#13294b);--uib-action-border:var(--uib-color-border-strong,#aab8cc)}.button--tertiary{--uib-action-bg:transparent;--uib-action-shadow:none;--uib-action-border:transparent;--uib-action-color:var(--uib-color-primary,#174a8b)}.button--destructive{--uib-action-bg:var(--uib-color-danger,#b4232a);--uib-action-color:#fff;--uib-action-border:var(--uib-color-danger,#b4232a)}.icon{display:inline-grid;place-items:center;min-width:1em}.label{overflow-wrap:anywhere}
-`;
-  function boolAttribute2(element, name, fallback = false) {
-    if (!element.hasAttribute(name)) return fallback;
-    const value = element.getAttribute(name);
-    if (value === "") return true;
-    return !FALSE_VALUES3.has(String(value).trim().toLowerCase());
-  }
-  function safeHref3(value) {
-    const href = String(value ?? "").trim();
-    if (!href || /[\u0000-\u0020\u007f\\]/.test(href) || href.startsWith("//") || /^[a-z][a-z\d+.-]*:/i.test(href) && !/^(https?|mailto|tel):/i.test(href)) return "";
-    return href;
-  }
-  var UibActionButton2 = class extends HTMLElement {
-    static get observedAttributes() {
-      return ["label", "href", "action", "action-token", "variant", "kind", "disabled", "target", "rel", "icon"];
-    }
-    constructor() {
-      super();
-      this.attachShadow({ mode: "open" });
-    }
-    connectedCallback() {
-      this.render();
-    }
-    attributeChangedCallback() {
-      if (this.isConnected) this.render();
-    }
-    get label() {
-      return this.getAttribute("label") || "";
-    }
-    set label(value) {
-      setOrRemoveAttribute(this, "label", value);
-    }
-    get href() {
-      return this.getAttribute("href") || "";
-    }
-    set href(value) {
-      setOrRemoveAttribute(this, "href", value);
-    }
-    get action() {
-      return this.getAttribute("action") || this.getAttribute("action-token") || "";
-    }
-    set action(value) {
-      setOrRemoveAttribute(this, "action", value);
-    }
-    get disabled() {
-      return boolAttribute2(this, "disabled", false);
-    }
-    set disabled(value) {
-      this.toggleAttribute("disabled", Boolean(value));
-    }
-    emitClick(event) {
-      if (this.disabled) {
-        event.preventDefault();
-        return;
-      }
-      const detail = { kind: this.getAttribute("kind") || "", variant: this.getAttribute("variant") || "secondary", label: this.label || this.textContent.trim(), href: safeHref3(this.href), action: this.action, actionToken: this.action, disabled: this.disabled, hasHref: Boolean(safeHref3(this.href)), originalEvent: event };
-      const allowed = this.dispatchEvent(new CustomEvent("uib-action-button-click", { bubbles: true, composed: true, cancelable: true, detail }));
-      this.dispatchEvent(new CustomEvent("uib-action", { bubbles: true, composed: true, detail }));
-      if (this.disabled || !allowed) event.preventDefault();
-    }
-    render() {
-      const label = this.label || this.textContent.trim() || "Action";
-      const href = safeHref3(this.href);
-      const variant = this.getAttribute("variant") || "secondary";
-      const icon = this.getAttribute("icon") || "";
-      const target = this.getAttribute("target") || "";
-      const rel = this.getAttribute("rel") || (target === "_blank" ? "noopener noreferrer" : "");
-      const className = `button button--${escapeHtml(variant)}`;
-      const disabled = this.disabled;
-      const commonAttrs = `class="${className}" part="button" aria-disabled="${disabled ? "true" : "false"}"`;
-      const contents = (icon ? `<span class="icon" aria-hidden="true">${escapeHtml(icon)}</span>` : "") + `<span class="label"><slot>` + escapeHtml(label) + `</slot></span>`;
-      this.shadowRoot.innerHTML = `<style> ` + styles23 + ` </style> ` + (href ? `<a ${commonAttrs} href="${escapeHtml(href)}" ${target ? `target="${escapeHtml(target)}"` : ""} ${rel ? `rel="${escapeHtml(rel)}"` : ""}>
-            ${contents}
-          </a>` : `<button ${commonAttrs} type="button" ${disabled ? "disabled" : ""}>
-            ${contents}
-          </button>`) + ` `;
-      this.shadowRoot.querySelector("a,button")?.addEventListener("click", (event) => this.emitClick(event));
-    }
-  };
-  defineUiBaseElement("uib-action-button", UibActionButton2);
-
-  // ../ui-base/packages/ui-base-ui/src/actions/uib-action-group.js
-  var styles24 = `
-:host{display:block}.group{display:flex;flex-wrap:wrap;align-items:center;gap:var(--uib-action-group-gap,.75rem)}:host([align="center"]) .group{justify-content:center}:host([align="end"]) .group{justify-content:flex-end}:host([stacked]) .group{display:grid;align-items:stretch}:host([stacked]) uib-action-button{width:100%}
-`;
-  function parseActions2(value) {
-    if (Array.isArray(value)) return value;
-    if (!value) return [];
-    try {
-      const parsed = JSON.parse(String(value));
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }
-  function boolish2(value, fallback = true) {
-    if (value === void 0 || value === null || value === "") return fallback;
-    if (typeof value === "boolean") return value;
-    return !["false", "0", "no", "off"].includes(String(value).trim().toLowerCase());
-  }
-  var UibActionGroup2 = class extends HTMLElement {
-    static get observedAttributes() {
-      return ["actions", "align", "stacked"];
-    }
-    constructor() {
-      super();
-      this._actions = void 0;
-      this.attachShadow({ mode: "open" });
-    }
-    connectedCallback() {
-      this.render();
-    }
-    attributeChangedCallback() {
-      if (this.isConnected) this.render();
-    }
-    get actions() {
-      return Array.isArray(this._actions) ? this._actions : parseActions2(this.getAttribute("actions"));
-    }
-    set actions(value) {
-      this._actions = Array.isArray(value) ? value : [];
-      setOrRemoveAttribute(this, "actions", JSON.stringify(this._actions));
-      if (this.isConnected) this.render();
-    }
-    renderAction(action, index) {
-      const item2 = action && typeof action === "object" ? action : {};
-      const label = item2.label || item2.text || item2.title || `Action ${index + 1}`;
-      const kind = item2.kind || item2.key || item2.name || item2.id || (index === 0 ? "primary" : index === 1 ? "secondary" : `action-${index + 1}`);
-      const variant = item2.variant || (index === 0 ? "primary" : "secondary");
-      const href = item2.href || item2.url || (String(item2.type || "").toLowerCase() === "link" ? item2.value : "");
-      const actionToken = item2.action || item2.actionToken || item2.token || (String(item2.type || "").toLowerCase() === "action" ? item2.value : "");
-      const shown = boolish2(item2.shown ?? item2.show ?? item2.visible, true);
-      if (!shown || !label) return "";
-      return `<uib-action-button label="` + escapeHtml(label) + `" kind="` + escapeHtml(kind) + `" variant="` + escapeHtml(variant) + `" href="` + escapeHtml(href || "") + `" action-token="` + escapeHtml(actionToken || "") + `" ` + (boolish2(item2.disabled, false) ? "disabled" : "") + ` ` + (item2.target ? `target="${escapeHtml(item2.target)}"` : "") + ` ` + (item2.rel ? `rel="${escapeHtml(item2.rel)}"` : "") + `></uib-action-button>`;
-    }
-    render() {
-      const actionMarkup = this.actions.map((action, index) => this.renderAction(action, index)).join("");
-      this.shadowRoot.innerHTML = `<style> ` + styles24 + ` </style><div class="group" part="group"> ` + (actionMarkup || "<slot></slot>") + ` </div>`;
-    }
-  };
-  defineUiBaseElement("uib-action-group", UibActionGroup2);
-
-  // ../ui-base/packages/ui-base-ui/src/media/uib-media.js
-  var styles25 = `
-:host{display:block;inline-size:100%;block-size:auto}.media{position:relative;display:block;inline-size:100%;overflow:hidden;border-radius:var(--uib-media-radius,inherit);background:var(--uib-media-bg,var(--uib-color-surface-soft,#eef4fb));aspect-ratio:var(--uib-media-ratio,auto)}.media img{display:block;inline-size:100%;block-size:100%;object-fit:var(--uib-media-fit,cover);object-position:var(--uib-media-position,center)}.fallback{display:grid;place-items:center;min-block-size:var(--uib-media-fallback-height,8rem);padding:1rem;color:var(--uib-media-fallback-color,var(--uib-color-muted,#53657f));font-weight:850;text-align:center}:host([role="icon"]) .media{aspect-ratio:1}:host([role="icon"]) .fallback{min-block-size:2.5rem}
-`;
-  function safeMediaSrc2(value) {
-    const src = String(value ?? "").trim();
-    if (!src || /^javascript:/i.test(src)) return "";
-    if (/^data:/i.test(src) && !/^data:image\//i.test(src)) return "";
-    return src;
-  }
-  var UibMedia2 = class extends HTMLElement {
-    static get observedAttributes() {
-      return ["src", "alt", "fit", "ratio", "position", "role", "fallback-label"];
-    }
-    constructor() {
-      super();
-      this.attachShadow({ mode: "open" });
-    }
-    connectedCallback() {
-      this.render();
-    }
-    attributeChangedCallback() {
-      if (this.isConnected) this.render();
-    }
-    get src() {
-      return this.getAttribute("src") || "";
-    }
-    set src(value) {
-      setOrRemoveAttribute(this, "src", value);
-    }
-    render() {
-      const src = safeMediaSrc2(this.src);
-      const alt = this.getAttribute("alt") || "";
-      const fit = this.getAttribute("fit") || (this.getAttribute("role") === "icon" ? "contain" : "cover");
-      const ratio = this.getAttribute("ratio") || "";
-      const position = this.getAttribute("position") || "center";
-      const fallback = this.getAttribute("fallback-label") || alt || "Image unavailable";
-      this.shadowRoot.innerHTML = `<style> ` + styles25 + ` </style><figure class="media" part="media" style="--uib-media-fit:` + escapeHtml(fit) + `;--uib-media-position:` + escapeHtml(position) + `;` + (ratio ? `--uib-media-ratio:${escapeHtml(ratio)};` : "") + `" > ` + (src ? `<img src="${escapeHtml(src)}" alt="${escapeHtml(alt)}" loading="lazy" decoding="async">` : `<div class="fallback" part="fallback">${escapeHtml(fallback)}</div>`) + ` </figure>`;
-    }
-  };
-  defineUiBaseElement("uib-media", UibMedia2);
-
-  // ../ui-base/packages/ui-base-ui/src/details/uib-detail-item.js
-  var styles26 = `
-:host{display:block;color:var(--uib-detail-color,var(--uib-color-ink,#13294b));font-family:var(--uib-font-family-sans,Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif)}*,*::before,*::after{box-sizing:border-box}.detail{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:.7rem;min-width:0;padding:var(--uib-detail-padding,.85rem);border:1px solid var(--uib-detail-border,var(--uib-color-border,rgba(19,41,75,.16)));border-radius:var(--uib-detail-radius,1rem);background:var(--uib-detail-bg,rgba(255,255,255,.72));box-shadow:var(--uib-detail-shadow,none)}.icon{width:var(--uib-detail-icon-size,2.35rem);height:var(--uib-detail-icon-size,2.35rem);display:grid;place-items:center;overflow:hidden;border-radius:var(--uib-detail-icon-radius,.82rem);background:var(--uib-detail-icon-bg,var(--uib-color-surface-soft,#eef4fb));color:var(--uib-detail-icon-color,var(--uib-color-primary,#174a8b));font-size:.78rem;font-weight:900;line-height:1}.icon uib-media,.icon uib-asset-image{width:100%;height:100%}.copy{min-width:0}.label{margin:0;color:var(--uib-detail-label-color,var(--uib-color-muted,#53657f));font-size:var(--uib-detail-label-size,.78rem);font-weight:900;letter-spacing:.04em;text-transform:uppercase}.value{margin:.12rem 0 0;color:var(--uib-detail-value-color,currentColor);font-size:var(--uib-detail-value-size,.98rem);font-weight:850;line-height:1.25;overflow-wrap:anywhere}.description{margin:.25rem 0 0;color:var(--uib-detail-description-color,var(--uib-color-muted,#53657f));font-size:.86rem;line-height:1.4}
-`;
-  function parseObject4(value) {
-    if (value && typeof value === "object" && !Array.isArray(value)) return value;
-    if (!value) return {};
-    try {
-      const parsed = JSON.parse(String(value));
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-  function safeImageSrc2(value) {
-    const src = String(value ?? "").trim();
-    if (!src || /^javascript:/i.test(src)) return "";
-    if (/^data:/i.test(src) && !/^data:image\//i.test(src)) return "";
-    if (/^https?:\/\//i.test(src) || /^data:image\//i.test(src)) return src;
-    if (src.startsWith("/") || src.startsWith("./") || src.startsWith("../")) return src;
-    if (/^[a-z0-9_.~%+-]+\.(svg|png|jpe?g|gif|webp|avif)([?#].*)?$/i.test(src)) return src;
-    return "";
-  }
-  function firstText2(...values) {
-    for (const value of values) {
-      if (value !== void 0 && value !== null && String(value).trim() !== "") return String(value).trim();
-    }
-    return "";
-  }
-  function iconText2(detail, index) {
-    const raw = firstText2(detail.icon, detail.label, Number.isFinite(index) ? index + 1 : 1);
-    return raw ? raw.slice(0, 2).toUpperCase() : "1";
-  }
-  function assetEntry2(assetMap, assetId) {
-    if (!assetId || !assetMap || typeof assetMap !== "object") return void 0;
-    return assetMap[assetId];
-  }
-  function assetEntryText2(entry, ...keys) {
-    if (!entry) return "";
-    if (typeof entry === "string") return keys.includes("url") || keys.includes("src") ? entry : "";
-    if (typeof entry !== "object") return "";
-    for (const key of keys) {
-      if (entry[key] !== void 0 && entry[key] !== null && String(entry[key]).trim() !== "") return String(entry[key]).trim();
-    }
-    return "";
-  }
-  function normalizeDetail2(value = {}) {
-    const row = value && typeof value === "object" && !Array.isArray(value) ? value : {};
-    return {
-      label: firstText2(row.label),
-      value: firstText2(row.value),
-      description: firstText2(row.description),
-      icon: firstText2(row.icon),
-      iconUrl: firstText2(row.iconUrl, row.icon_url, row.iconSrc, row.iconHref, row.iconImage),
-      iconAssetId: firstText2(row.iconAssetId, row.icon_asset_id, row.assetId, row.asset_id),
-      iconAlt: firstText2(row.iconAlt, row.icon_alt, row.alt)
-    };
-  }
-  var UibDetailItem2 = class extends HTMLElement {
-    static get observedAttributes() {
-      return ["detail", "label", "value", "description", "icon", "icon-url", "icon-src", "asset-id", "icon-asset-id", "asset-map", "alt", "icon-alt", "index"];
-    }
-    constructor() {
-      super();
-      this._detail = void 0;
-      this._assetMap = void 0;
-      this.attachShadow({ mode: "open" });
-    }
-    connectedCallback() {
-      this.render();
-    }
-    attributeChangedCallback() {
-      if (this.isConnected) this.render();
-    }
-    get detail() {
-      if (this._detail && typeof this._detail === "object") return normalizeDetail2(this._detail);
-      const detail = normalizeDetail2(parseObject4(this.getAttribute("detail")));
-      return normalizeDetail2({
-        ...detail,
-        label: firstText2(this.getAttribute("label"), detail.label),
-        value: firstText2(this.getAttribute("value"), detail.value),
-        description: firstText2(this.getAttribute("description"), detail.description),
-        icon: firstText2(this.getAttribute("icon"), detail.icon),
-        iconUrl: firstText2(this.getAttribute("icon-url"), this.getAttribute("icon-src"), detail.iconUrl),
-        iconAssetId: firstText2(this.getAttribute("asset-id"), this.getAttribute("icon-asset-id"), detail.iconAssetId),
-        iconAlt: firstText2(this.getAttribute("icon-alt"), this.getAttribute("alt"), detail.iconAlt)
-      });
-    }
-    set detail(value) {
-      this._detail = normalizeDetail2(value);
-      setOrRemoveAttribute(this, "detail", JSON.stringify(this._detail));
-      if (this.isConnected) this.render();
-    }
-    get assetMap() {
-      if (this._assetMap && typeof this._assetMap === "object") return this._assetMap;
-      return parseObject4(this.getAttribute("asset-map"));
-    }
-    set assetMap(value) {
-      this._assetMap = value && typeof value === "object" ? value : {};
-      setOrRemoveAttribute(this, "asset-map", JSON.stringify(this._assetMap));
-      if (this.isConnected) this.render();
-    }
-    get index() {
-      const value = Number.parseInt(this.getAttribute("index") || "0", 10);
-      return Number.isFinite(value) ? value : 0;
-    }
-    iconMarkup(detail) {
-      const assetMap = this.assetMap;
-      const entry = assetEntry2(assetMap, detail.iconAssetId);
-      const explicitSrc = safeImageSrc2(detail.iconUrl);
-      const mappedSrc = safeImageSrc2(assetEntryText2(entry, "url", "src", "href", "publicUrl", "public_url"));
-      const src = explicitSrc || mappedSrc;
-      const assetId = detail.iconAssetId;
-      const alt = firstText2(detail.iconAlt, assetEntryText2(entry, "alt", "altText", "alt_text", "description"), detail.label);
-      if (src || assetId) {
-        if (typeof customElements !== "undefined" && customElements.get("uib-asset-image")) {
-          return `<span class="icon icon--image"><uib-asset-image src="` + escapeHtml(src) + `" asset-id="` + escapeHtml(assetId) + `" alt="` + escapeHtml(alt) + `" role="icon" fit="contain" asset-map='` + escapeHtml(JSON.stringify(assetMap || {})) + `' fallback-label="` + escapeHtml(iconText2(detail, this.index)) + `"></uib-asset-image></span>`;
-        }
-        if (src) {
-          return `<span class="icon icon--image"><uib-media src="` + escapeHtml(src) + `" alt="` + escapeHtml(alt) + `" role="icon" fit="contain" fallback-label="` + escapeHtml(iconText2(detail, this.index)) + `"></uib-media></span>`;
-        }
-      }
-      return `<span class="icon icon--text" aria-hidden="true">` + escapeHtml(iconText2(detail, this.index)) + `</span>`;
-    }
-    render() {
-      const detail = this.detail;
-      this.shadowRoot.innerHTML = `<style>` + styles26 + `</style><div class="detail" part="item"> ` + this.iconMarkup(detail) + ` <div class="copy"><dt class="label" part="label">` + escapeHtml(detail.label) + `</dt><dd class="value" part="value">` + escapeHtml(detail.value) + `</dd> ` + (detail.description ? `<dd class="description" part="description">${escapeHtml(detail.description)}</dd>` : "") + ` </div></div>`;
-    }
-  };
-  defineUiBaseElement("uib-detail-item", UibDetailItem2);
-
-  // ../ui-base/packages/ui-base-ui/src/details/uib-detail-list.js
-  var styles27 = `
-:host{display:block;color:var(--uib-detail-color,var(--uib-color-ink,#13294b));font-family:var(--uib-font-family-sans,Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif)}*,*::before,*::after{box-sizing:border-box}.details{display:grid;grid-template-columns:repeat(var(--uib-detail-columns,auto-fit),minmax(var(--uib-detail-min-width,9rem),1fr));gap:var(--uib-detail-gap,.75rem);margin:0;padding:0;list-style:none}uib-detail-item{display:block;min-width:0}
-`;
-  function parseDetails3(value) {
-    if (Array.isArray(value)) return value;
-    if (!value) return [];
-    try {
-      const parsed = JSON.parse(String(value));
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }
-  function parseAssetMap2(value) {
-    if (value && typeof value === "object" && !Array.isArray(value)) return value;
-    if (!value) return {};
-    try {
-      const parsed = JSON.parse(String(value));
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-  function cleanDetail4(value) {
-    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
-  }
-  var UibDetailList2 = class extends HTMLElement {
-    static get observedAttributes() {
-      return ["details", "asset-map"];
-    }
-    constructor() {
-      super();
-      this._details = void 0;
-      this._assetMap = void 0;
-      this.attachShadow({ mode: "open" });
-    }
-    connectedCallback() {
-      this.render();
-    }
-    attributeChangedCallback() {
-      if (this.isConnected) this.render();
-    }
-    get details() {
-      return Array.isArray(this._details) ? this._details : parseDetails3(this.getAttribute("details"));
-    }
-    set details(value) {
-      this._details = Array.isArray(value) ? value : [];
-      setOrRemoveAttribute(this, "details", JSON.stringify(this._details));
-      if (this.isConnected) this.render();
-    }
-    get assetMap() {
-      return this._assetMap && typeof this._assetMap === "object" ? this._assetMap : parseAssetMap2(this.getAttribute("asset-map"));
-    }
-    set assetMap(value) {
-      this._assetMap = value && typeof value === "object" ? value : {};
-      setOrRemoveAttribute(this, "asset-map", JSON.stringify(this._assetMap));
-      if (this.isConnected) this.render();
-    }
-    render() {
-      const details = this.details;
-      const assetMap = this.assetMap;
-      const assetMapJson = JSON.stringify(assetMap || {});
-      this.shadowRoot.innerHTML = `<style>` + styles27 + `</style><dl class="details" part="list"> ` + details.map((item2, index) => {
-        const row = cleanDetail4(item2);
-        return `<uib-detail-item
-            part="item"
-            index="${index}"
-            label="${escapeHtml(row.label || "")}"
-            value="${escapeHtml(row.value || "")}"
-            description="${escapeHtml(row.description || "")}"
-            icon="${escapeHtml(row.icon || "")}"
-            icon-url="${escapeHtml(row.iconUrl || row.icon_url || row.iconSrc || row.iconHref || row.iconImage || "")}"
-            asset-id="${escapeHtml(row.iconAssetId || row.icon_asset_id || row.assetId || row.asset_id || "")}"
-            icon-alt="${escapeHtml(row.iconAlt || row.icon_alt || row.alt || "")}"
-            asset-map='${escapeHtml(assetMapJson)}'
-          ></uib-detail-item>`;
-      }).join("") + ` </dl>`;
-    }
-  };
-  defineUiBaseElement("uib-detail-list", UibDetailList2);
-
   // ../ui-base/packages/ui-base-assets/src/asset-core.js
   var ASSET_FILE_TYPES = [
     "image",
@@ -5810,7 +5337,7 @@ summary.instruction__summary::-webkit-details-marker{display:none}
   }
 
   // ../ui-base/packages/ui-base-assets/src/components/uib-asset-image.js
-  var styles28 = `
+  var styles20 = `
 ${baseAssetStyles}
 :host{display:block;inline-size:100%;block-size:100%}.asset-image{inline-size:100%;block-size:100%;min-block-size:var(--uib-asset-image-min-height,0)}.asset-image uib-media{inline-size:100%;block-size:100%}.asset-image--unresolved{display:grid;place-items:center;min-block-size:var(--uib-asset-image-placeholder-height,4rem);padding:.75rem;border:1px dashed var(--uib-assets-border-strong);border-radius:var(--uib-assets-radius-sm);background:var(--uib-assets-surface-soft);color:var(--uib-assets-muted);text-align:center;font-size:.8rem;font-weight:850}.asset-image--icon{max-inline-size:var(--uib-asset-image-icon-size,4rem);aspect-ratio:1}.asset-image--background{position:absolute;inset:0;min-block-size:100%}.asset-image--background uib-media{position:absolute;inset:0}
 `;
@@ -5898,17 +5425,17 @@ ${baseAssetStyles}
       if (this.isConnected) void this.resolveAsync();
     }
     currentSource() {
-      const explicitSrc = safeMediaSrc2(this.getAttribute("src") || "");
+      const explicitSrc = safeMediaSrc(this.getAttribute("src") || "");
       if (explicitSrc) return explicitSrc;
       const asset = this.asset;
       if (asset) {
         const normalized = normalizeAsset(asset);
-        const assetSrc = safeMediaSrc2(normalized.publicUrl || normalized.url || normalized.downloadUrl || normalized.thumbnailUrl || "");
+        const assetSrc = safeMediaSrc(normalized.publicUrl || normalized.url || normalized.downloadUrl || normalized.thumbnailUrl || "");
         if (assetSrc) return assetSrc;
       }
-      const mapped = safeMediaSrc2(sourceFromAssetMap(this.assetMap, this.assetId));
+      const mapped = safeMediaSrc(sourceFromAssetMap(this.assetMap, this.assetId));
       if (mapped) return mapped;
-      return safeMediaSrc2(this._resolvedSrc);
+      return safeMediaSrc(this._resolvedSrc);
     }
     currentAlt() {
       const explicitAlt = this.getAttribute("alt") || "";
@@ -5948,7 +5475,7 @@ ${baseAssetStyles}
       const fit = this.getAttribute("fit") || (role === "icon" || role === "svg" ? "contain" : "cover");
       const ratio = this.getAttribute("ratio") || (role === "icon" ? "1/1" : "16/9");
       const fallback = this.getAttribute("fallback-label") || (this.assetId ? `Asset ${this.assetId}` : "No image selected");
-      this.shadowRoot.innerHTML = `<style> ` + styles28 + ` </style><div class="asset-image asset-image--` + escapeHtml2(role) + `" part="container"> ` + (src ? `<uib-media
+      this.shadowRoot.innerHTML = `<style> ` + styles20 + ` </style><div class="asset-image asset-image--` + escapeHtml2(role) + `" part="container"> ` + (src ? `<uib-media
             src="${escapeHtml2(src)}"
             alt="${escapeHtml2(alt)}"
             role="${escapeHtml2(role)}"
@@ -6063,7 +5590,7 @@ ${baseAssetStyles}
     const parsed = parseJson2(value, []);
     return Array.isArray(parsed) ? parsed : [];
   }
-  function parseObject5(value) {
+  function parseObject4(value) {
     const parsed = parseJson2(value, {});
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
   }
@@ -6270,7 +5797,7 @@ ${baseAssetStyles}
 
   // ../ui-base/packages/ui-base-hero/src/uib-hero.js
   var BOOLEAN_FALSE_VALUES = /* @__PURE__ */ new Set(["false", "0", "no", "off"]);
-  var styles29 = `
+  var styles21 = `
   :host {
     --uib-hero-background: #f8fbff;
     --uib-hero-surface: rgba(255, 255, 255, 0.88);
@@ -6773,7 +6300,7 @@ ${baseAssetStyles}
       return fallback;
     }
   }
-  function safeHref4(value) {
+  function safeHref3(value) {
     const href = String(value ?? "").trim();
     if (!href) return "#";
     if (/[\u0000-\u0020\u007f\\]/.test(href) || href.startsWith("//") || /^[a-z][a-z\d+.-]*:/i.test(href) && !/^(https?|mailto|tel):/i.test(href)) return "#";
@@ -7371,17 +6898,17 @@ ${baseAssetStyles}
       const detailsMarkup = this.renderDetails(this.details, assetMap);
       const actionsMarkup = this.renderActions();
       const resolvedVisual = resolveVisualSourceValue(visualSource, visualSrc, visualAssetId);
-      const visualMarkup = resolvedVisual.source !== "none" ? `<uib-asset-image src="` + escapeHtml4(safeHref4(resolvedVisual.src)) + `" asset-id="` + escapeHtml4(resolvedVisual.assetId) + `" asset-map='` + escapeHtml4(assetMap) + `' alt="` + escapeHtml4(visualAlt) + `" role="` + escapeHtml4(visualRole) + `" fit="` + (visualRole === "icon" || visualRole === "svg" ? "contain" : "cover") + `" fallback-label="` + escapeHtml4(headline) + `"></uib-asset-image>` : `<div class="uib-hero__visual-placeholder" aria-hidden="true"><div class="uib-hero__visual-card"><strong>` + escapeHtml4(headline) + `</strong><div class="uib-hero__visual-line"></div><div class="uib-hero__visual-line"></div><div class="uib-hero__visual-line"></div></div></div>`;
+      const visualMarkup = resolvedVisual.source !== "none" ? `<uib-asset-image src="` + escapeHtml4(safeHref3(resolvedVisual.src)) + `" asset-id="` + escapeHtml4(resolvedVisual.assetId) + `" asset-map='` + escapeHtml4(assetMap) + `' alt="` + escapeHtml4(visualAlt) + `" role="` + escapeHtml4(visualRole) + `" fit="` + (visualRole === "icon" || visualRole === "svg" ? "contain" : "cover") + `" fallback-label="` + escapeHtml4(headline) + `"></uib-asset-image>` : `<div class="uib-hero__visual-placeholder" aria-hidden="true"><div class="uib-hero__visual-card"><strong>` + escapeHtml4(headline) + `</strong><div class="uib-hero__visual-line"></div><div class="uib-hero__visual-line"></div><div class="uib-hero__visual-line"></div></div></div>`;
       const visualContainerMarkup = `<div class="uib-hero__visual" part="visual" data-visual-role="` + escapeHtml4(visualRole) + `" data-visual-source="` + escapeHtml4(resolvedVisual.source) + `"><slot name="visual">` + visualMarkup + `</slot></div>`;
       const usesBackgroundVisual = visualPosition === "background";
-      this.shadowRoot.innerHTML = `<style>` + styles29 + `</style><section class="uib-hero uib-hero--` + escapeHtml4(theme) + ` uib-hero--` + escapeHtml4(size) + ` uib-hero--` + escapeHtml4(visualPosition) + `" part="hero" aria-label="` + escapeHtml4(headline) + `" style="--uib-hero-layout-opacity: ` + layoutOpacity + `;"> ` + (usesBackgroundVisual ? visualContainerMarkup : "") + ` ` + navMarkup + ` <div class="uib-hero__layout" part="layout"><div class="uib-hero__content" part="content"><uib-heading-block eyebrow="` + escapeHtml4(eyebrow) + `" headline="` + escapeHtml4(headline) + `" subheadline="` + escapeHtml4(subheadline) + `" size="` + escapeHtml4(size) + `"></uib-heading-block> ` + actionsMarkup + ` <div class="uib-hero__trust" part="trust"><slot name="trust">` + (trustSignal ? escapeHtml4(trustSignal) : "") + `</slot></div><slot name="after-content"></slot></div> ` + (usesBackgroundVisual ? "" : visualContainerMarkup) + ` </div> ` + detailsMarkup + ` </section>`;
+      this.shadowRoot.innerHTML = `<style>` + styles21 + `</style><section class="uib-hero uib-hero--` + escapeHtml4(theme) + ` uib-hero--` + escapeHtml4(size) + ` uib-hero--` + escapeHtml4(visualPosition) + `" part="hero" aria-label="` + escapeHtml4(headline) + `" style="--uib-hero-layout-opacity: ` + layoutOpacity + `;"> ` + (usesBackgroundVisual ? visualContainerMarkup : "") + ` ` + navMarkup + ` <div class="uib-hero__layout" part="layout"><div class="uib-hero__content" part="content"><uib-heading-block eyebrow="` + escapeHtml4(eyebrow) + `" headline="` + escapeHtml4(headline) + `" subheadline="` + escapeHtml4(subheadline) + `" size="` + escapeHtml4(size) + `"></uib-heading-block> ` + actionsMarkup + ` <div class="uib-hero__trust" part="trust"><slot name="trust">` + (trustSignal ? escapeHtml4(trustSignal) : "") + `</slot></div><slot name="after-content"></slot></div> ` + (usesBackgroundVisual ? "" : visualContainerMarkup) + ` </div> ` + detailsMarkup + ` </section>`;
       this.bindActionHandlers();
     }
     renderNavigation(brandLabel, brandMark, items2) {
       const hasNav = brandLabel || items2.length;
       return `<header class="uib-hero__nav" part="nav" ` + (hasNav ? "" : "hidden") + `><div class="uib-hero__brand" part="brand" ` + (brandLabel ? "" : "hidden") + `><span class="uib-hero__brand-mark" part="brand-mark" aria-hidden="true">` + escapeHtml4(brandMark) + `</span><span>` + escapeHtml4(brandLabel) + `</span></div><div class="uib-hero__nav-links" part="nav-links"><slot name="navigation">` + items2.map((item2) => {
         const label = escapeHtml4(item2.label || "Link");
-        const href = escapeHtml4(safeHref4(item2.href));
+        const href = escapeHtml4(safeHref3(item2.href));
         return `<a href="${href}">${label}</a>`;
       }).join("") + `</slot></div></header>`;
     }
@@ -7448,7 +6975,7 @@ ${baseAssetStyles}
     }
     renderAction(action) {
       const safeLabel = escapeHtml4(action.label);
-      const safeLink = safeHref4(action.href);
+      const safeLink = safeHref3(action.href);
       const variant = normalizeActionVariant(action.variant, action.kind || "secondary");
       const actionName = variant;
       const actionKey = action.kind || action.id || actionName;
@@ -7540,11 +7067,11 @@ ${baseAssetStyles}
       return this.record;
     }
     loadHeroData(value) {
-      this.record = parseObject5(value);
+      this.record = parseObject4(value);
     }
     readHeroDataFromAttributes() {
       const raw = this.getAttribute("hero-data") || this.getAttribute("hero-json") || "";
-      if (raw) this.heroRecord = normalizeHeroRecord(parseObject5(raw));
+      if (raw) this.heroRecord = normalizeHeroRecord(parseObject4(raw));
     }
     render() {
       const record = normalizeHeroRecord(this.heroRecord);
@@ -8972,7 +8499,7 @@ ${baseAssetStyles}
   registerElement("uib-asset-picker", UibAssetPicker);
 
   // ../ui-base/packages/ui-base-assets/src/components/uib-visual-source-control.js
-  var styles30 = `
+  var styles22 = `
 ${baseAssetStyles}
 .visual-control{display:grid;gap:1rem}.visual-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem}.visual-field{display:grid;gap:.35rem;color:var(--uib-assets-muted);font-size:.85rem;font-weight:850}.visual-field--wide{grid-column:1/-1}.visual-preview{display:grid;grid-template-columns:minmax(9rem,14rem) minmax(0,1fr);gap:.85rem;align-items:center;padding:.85rem;border:1px solid var(--uib-assets-border);border-radius:var(--uib-assets-radius-sm);background:var(--uib-assets-surface-soft)}.visual-preview uib-asset-image{min-height:7rem}.visual-summary{display:grid;gap:.35rem}.visual-summary strong{color:var(--uib-assets-text)}.visual-note{margin:0;color:var(--uib-assets-muted);font-size:.86rem;line-height:1.45}@media(max-width:720px){.visual-grid,.visual-preview{grid-template-columns:1fr}}
 `;
@@ -9112,382 +8639,12 @@ ${baseAssetStyles}
     render() {
       const value = this.value();
       const label = this.getAttribute("label") || "Visual source";
-      this.shadowRoot.innerHTML = `<style> ` + styles30 + ` </style><section class="visual-control" part="control"><div><h3 class="title"> ` + escapeHtml2(label) + ` </h3><p class="subtitle"> Source tells where the visual comes from. Role tells how the Hero should present it. </p></div><div class="visual-grid"><label class="visual-field"><span> Source </span><select data-field="visualSource"><option value="none" ` + (value.visualSource === "none" ? "selected" : "") + `> None </option><option value="url" ` + (value.visualSource === "url" ? "selected" : "") + `> URL </option><option value="asset" ` + (value.visualSource === "asset" ? "selected" : "") + `> Asset ID </option></select></label><label class="visual-field"><span> Role </span><select data-field="visualRole"><option value="image" ` + (value.visualRole === "image" ? "selected" : "") + `> Image </option><option value="icon" ` + (value.visualRole === "icon" ? "selected" : "") + `> Icon </option><option value="background" ` + (value.visualRole === "background" ? "selected" : "") + `> Background </option><option value="svg" ` + (value.visualRole === "svg" ? "selected" : "") + `> SVG </option></select></label><label class="visual-field visual-field--wide"><span> URL / data image </span><input data-field="visualSrc" value="` + escapeHtml2(value.visualSrc) + `" placeholder="https://example.local/image.png or data:image/svg+xml,..."></label><label class="visual-field"><span> Asset ID </span><input data-field="visualAssetId" value="` + escapeHtml2(value.visualAssetId) + `" placeholder="asset_123"></label><label class="visual-field"><span> Alt text </span><input data-field="visualAlt" value="` + escapeHtml2(value.visualAlt) + `"></label> ` + this.pickerMarkup(value) + ` </div><div class="visual-preview" part="preview"></div></section>`;
+      this.shadowRoot.innerHTML = `<style> ` + styles22 + ` </style><section class="visual-control" part="control"><div><h3 class="title"> ` + escapeHtml2(label) + ` </h3><p class="subtitle"> Source tells where the visual comes from. Role tells how the Hero should present it. </p></div><div class="visual-grid"><label class="visual-field"><span> Source </span><select data-field="visualSource"><option value="none" ` + (value.visualSource === "none" ? "selected" : "") + `> None </option><option value="url" ` + (value.visualSource === "url" ? "selected" : "") + `> URL </option><option value="asset" ` + (value.visualSource === "asset" ? "selected" : "") + `> Asset ID </option></select></label><label class="visual-field"><span> Role </span><select data-field="visualRole"><option value="image" ` + (value.visualRole === "image" ? "selected" : "") + `> Image </option><option value="icon" ` + (value.visualRole === "icon" ? "selected" : "") + `> Icon </option><option value="background" ` + (value.visualRole === "background" ? "selected" : "") + `> Background </option><option value="svg" ` + (value.visualRole === "svg" ? "selected" : "") + `> SVG </option></select></label><label class="visual-field visual-field--wide"><span> URL / data image </span><input data-field="visualSrc" value="` + escapeHtml2(value.visualSrc) + `" placeholder="https://example.local/image.png or data:image/svg+xml,..."></label><label class="visual-field"><span> Asset ID </span><input data-field="visualAssetId" value="` + escapeHtml2(value.visualAssetId) + `" placeholder="asset_123"></label><label class="visual-field"><span> Alt text </span><input data-field="visualAlt" value="` + escapeHtml2(value.visualAlt) + `"></label> ` + this.pickerMarkup(value) + ` </div><div class="visual-preview" part="preview"></div></section>`;
       this.renderPreviewOnly();
       this.bind();
     }
   };
   registerElement("uib-visual-source-control", UibVisualSourceControl);
-
-  // ../ui-base/packages/ui-base-ui/src/details/uib-detail-item-edit.js
-  var styles31 = `
-:host{display:block;color:var(--uib-detail-editor-color,var(--uib-color-ink,#13294b));font-family:var(--uib-font-family-sans,Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif)}*,*::before,*::after{box-sizing:border-box}.fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem}.field{display:grid;gap:.3rem;color:var(--uib-color-muted,#53657f);font-size:.82rem;font-weight:850}.field--wide{grid-column:1/-1}.field-note{color:var(--uib-color-muted,#53657f);font-size:.78rem;font-weight:650;line-height:1.35}input,textarea{width:100%;min-height:2.35rem;border:1px solid var(--uib-color-border,#d9e2f0);border-radius:.75rem;padding:.58rem .7rem;background:var(--uib-color-surface,#fff);color:var(--uib-color-ink,#13294b);font:inherit;font-weight:700}textarea{min-height:4.5rem;resize:vertical}@media(max-width:720px){.fields{grid-template-columns:1fr}}
-`;
-  function parseObject6(value) {
-    if (value && typeof value === "object" && !Array.isArray(value)) return value;
-    if (!value) return {};
-    try {
-      const parsed = JSON.parse(String(value));
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-  function stringValue3(value) {
-    return value === null || value === void 0 ? "" : String(value);
-  }
-  function cleanDetail5(value) {
-    const row = value && typeof value === "object" && !Array.isArray(value) ? value : {};
-    const detail = {
-      label: stringValue3(row.label),
-      value: stringValue3(row.value),
-      icon: stringValue3(row.icon),
-      iconUrl: stringValue3(row.iconUrl || row.icon_url || row.iconSrc || row.iconHref || row.iconImage),
-      iconAssetId: stringValue3(row.iconAssetId || row.icon_asset_id || row.assetId || row.asset_id),
-      iconAlt: stringValue3(row.iconAlt || row.icon_alt || row.alt),
-      description: stringValue3(row.description)
-    };
-    return Object.fromEntries(Object.entries(detail).filter(([, item2]) => item2 !== ""));
-  }
-  function firstTextValue3(value, keys) {
-    const queue = [value];
-    const visited = /* @__PURE__ */ new Set();
-    while (queue.length) {
-      const current = queue.shift();
-      if (!current || typeof current !== "object" || visited.has(current)) continue;
-      visited.add(current);
-      for (const key of keys) {
-        const candidate = current[key];
-        if (candidate !== void 0 && candidate !== null && candidate !== "") return String(candidate);
-      }
-      for (const nestedKey of ["insert", "selection", "asset", "record", "storageRecord", "raw"]) {
-        if (current[nestedKey]) queue.push(current[nestedKey]);
-      }
-    }
-    return "";
-  }
-  var UibDetailItemEdit2 = class extends HTMLElement {
-    static get observedAttributes() {
-      return ["detail", "label", "use-asset-picker", "application-key", "api-base-url", "asset-map", "index"];
-    }
-    constructor() {
-      super();
-      this._detail = void 0;
-      this._suppressAttributeRender = false;
-      this.headers = void 0;
-      this.getAuthHeaders = void 0;
-      this.attachShadow({ mode: "open" });
-    }
-    connectedCallback() {
-      this.render();
-    }
-    attributeChangedCallback() {
-      if (this.isConnected && !this._suppressAttributeRender) this.render();
-    }
-    get detail() {
-      if (this._detail) return cleanDetail5(this._detail);
-      return cleanDetail5(parseObject6(this.getAttribute("detail")));
-    }
-    set detail(value) {
-      this._detail = cleanDetail5(value);
-      this.syncDetailAttribute(this._detail);
-      if (this.isConnected) this.render();
-    }
-    get index() {
-      const value = Number.parseInt(this.getAttribute("index") || "0", 10);
-      return Number.isFinite(value) ? value : 0;
-    }
-    syncDetailAttribute(detail) {
-      this._suppressAttributeRender = true;
-      setOrRemoveAttribute(this, "detail", JSON.stringify(cleanDetail5(detail)));
-      this._suppressAttributeRender = false;
-    }
-    collectDetail() {
-      const fieldValue2 = (name) => this.shadowRoot.querySelector(`[data-field="${name}"]`)?.value || "";
-      return cleanDetail5({
-        label: fieldValue2("label"),
-        value: fieldValue2("value"),
-        icon: fieldValue2("icon"),
-        iconUrl: fieldValue2("iconUrl"),
-        iconAssetId: fieldValue2("iconAssetId"),
-        iconAlt: fieldValue2("iconAlt"),
-        description: fieldValue2("description")
-      });
-    }
-    emitChange(extra = {}) {
-      const detail = this.detail;
-      const eventDetail = {
-        index: this.index,
-        oldValue: void 0,
-        newValue: detail,
-        detail,
-        ...extra
-      };
-      this.dispatchEvent(new CustomEvent("change", { bubbles: true, composed: true, detail: eventDetail }));
-      this.dispatchEvent(new CustomEvent("uib-detail-item-edit-change", { bubbles: true, composed: true, detail: eventDetail }));
-    }
-    updateFromFields(extra = {}) {
-      this._detail = this.collectDetail();
-      this.emitChange(extra);
-    }
-    emitAssetChange(extra = {}) {
-      const detail = this.detail;
-      this.dispatchEvent(new CustomEvent("uib-detail-item-asset-change", {
-        bubbles: true,
-        composed: true,
-        detail: {
-          index: this.index,
-          assetId: detail.iconAssetId || "",
-          detail,
-          ...extra
-        }
-      }));
-    }
-    setAssetId(assetId, extra = {}) {
-      const input = this.shadowRoot.querySelector('[data-field="iconAssetId"]');
-      if (input) input.value = assetId;
-      this.updateFromFields({ field: "iconAssetId", assetId, ...extra });
-      this.emitAssetChange({ assetId, ...extra });
-    }
-    pickerMarkup(detail) {
-      if (!this.hasAttribute("use-asset-picker")) return "";
-      const appKey = this.getAttribute("application-key") || "";
-      const baseUrl = this.getAttribute("api-base-url") || "";
-      const assetId = detail.iconAssetId || "";
-      return `<div class="field field--wide"><span>Asset picker</span><span class="field-note">Selecting an asset stores its ID in iconAssetId. Icon URL and alt text below can override the resolved asset image and alt text.</span><uib-asset-picker data-detail-picker="true" data-picker-mode="simple" label="Detail icon asset" placeholder="Select or upload icon" value="` + escapeHtml(assetId) + `" application-key="` + escapeHtml(appKey) + `" default-application-key="` + escapeHtml(appKey) + `" api-base-url="` + escapeHtml(baseUrl) + `" selection-mode="single" view="list" default-layout="list" default-asset-type="image" default-file-type="image" default-reuse-scope="global" default-scope="global" default-visibility="public" asset-visibility="public" allow-upload insertable-only insertable-file-types="image,icon,svg" accepted-file-types="image/png,image/jpeg,image/gif,image/webp,image/svg+xml,image/avif" copy-on-select="false" selection-behavior="select" ></uib-asset-picker></div>`;
-    }
-    configurePicker() {
-      const picker = this.shadowRoot.querySelector("uib-asset-picker[data-detail-picker]");
-      if (!picker) return;
-      const assetId = this.detail.iconAssetId || "";
-      picker.headers = typeof this.getAuthHeaders === "function" ? this.getAuthHeaders() : this.headers;
-      picker.getAuthHeaders = this.getAuthHeaders;
-      picker.value = assetId;
-      picker.selectedAssetIds = assetId ? [assetId] : [];
-      picker.addEventListener("uib-asset-select", (event) => {
-        event.stopPropagation();
-        const assetId2 = firstTextValue3(event.detail, ["assetId", "asset_id", "id", "value"]);
-        if (assetId2) this.setAssetId(assetId2, { asset: event.detail?.asset || event.detail?.selection?.asset || null, sourceEvent: event.type });
-      });
-      picker.addEventListener("asset-selected", (event) => {
-        event.stopPropagation();
-        const assetId2 = firstTextValue3(event.detail, ["assetId", "asset_id", "id", "value"]);
-        if (assetId2) this.setAssetId(assetId2, { asset: event.detail?.asset || event.detail?.selection?.asset || null, sourceEvent: event.type });
-      });
-      picker.addEventListener("uib-asset-clear", (event) => {
-        event.stopPropagation();
-        this.setAssetId("", { cleared: true, sourceEvent: event.type });
-      });
-      picker.addEventListener("asset-cleared", (event) => {
-        event.stopPropagation();
-        this.setAssetId("", { cleared: true, sourceEvent: event.type });
-      });
-      if (!picker.dataset.uibConfigured && typeof picker.loadAll === "function") {
-        picker.dataset.uibConfigured = "true";
-        window.setTimeout(() => void picker.loadAll(), 0);
-      }
-    }
-    bind() {
-      this.shadowRoot.querySelectorAll("input,textarea").forEach((input) => {
-        input.addEventListener("input", () => this.updateFromFields());
-      });
-      this.configurePicker();
-    }
-    render() {
-      const detail = this.detail;
-      this.shadowRoot.innerHTML = `<style>` + styles31 + `</style><div class="fields" part="fields"><label class="field"><span>Label</span><input data-field="label" value="` + escapeHtml(detail.label || "") + `"></label><label class="field"><span>Value</span><input data-field="value" value="` + escapeHtml(detail.value || "") + `"></label><label class="field"><span>Text icon fallback</span><input data-field="icon" value="` + escapeHtml(detail.icon || "") + `" placeholder="ex: OK"></label><label class="field"><span>Icon asset ID</span><input data-field="iconAssetId" value="` + escapeHtml(detail.iconAssetId || "") + `" placeholder="asset_123"></label> ` + this.pickerMarkup(detail) + ` <label class="field"><span>Icon URL override</span><input data-field="iconUrl" value="` + escapeHtml(detail.iconUrl || "") + `" placeholder="/icons/example.svg"></label><label class="field"><span>Icon alt override</span><input data-field="iconAlt" value="` + escapeHtml(detail.iconAlt || "") + `"></label><label class="field field--wide"><span>Description</span><textarea data-field="description">` + escapeHtml(detail.description || "") + `</textarea></label></div>`;
-      this.bind();
-    }
-  };
-  defineUiBaseElement("uib-detail-item-edit", UibDetailItemEdit2);
-
-  // ../ui-base/packages/ui-base-ui/src/details/uib-detail-list-editor.js
-  var styles32 = `
-:host{display:block;color:var(--uib-detail-editor-color,var(--uib-color-ink,#13294b));font-family:var(--uib-font-family-sans,Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif)}*,*::before,*::after{box-sizing:border-box}.editor{display:grid;gap:1rem}.toolbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.75rem}.title{margin:0;font-size:1rem;line-height:1.2}.hint{margin:.2rem 0 0;color:var(--uib-color-muted,#53657f);font-size:.88rem;line-height:1.45}.rows{display:grid;gap:.85rem}.row{display:grid;gap:.75rem;padding:.85rem;border:1px solid var(--uib-color-border,#d9e2f0);border-radius:1rem;background:var(--uib-color-surface,#fff)}.actions{display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap}.button{display:inline-flex;align-items:center;justify-content:center;min-height:2.25rem;padding:.48rem .75rem;border:1px solid var(--uib-color-border-strong,#aab8cc);border-radius:999px;background:var(--uib-color-surface,#fff);color:var(--uib-color-ink,#13294b);cursor:pointer;font:inherit;font-weight:850}.button--primary{border-color:var(--uib-color-primary,#174a8b);background:var(--uib-color-primary,#174a8b);color:#fff}.button--danger{border-color:rgba(180,35,42,.35);color:var(--uib-color-danger,#b4232a)}.button:disabled{cursor:not-allowed;opacity:.48}.preview{padding:.75rem;border-radius:1rem;background:var(--uib-color-surface-soft,#f8fbff)}.empty{padding:1rem;border:1px dashed var(--uib-color-border-strong,#aab8cc);border-radius:1rem;color:var(--uib-color-muted,#53657f);text-align:center}uib-detail-item-edit{display:block}
-`;
-  function parseDetails4(value) {
-    if (Array.isArray(value)) return value;
-    if (!value) return [];
-    try {
-      const parsed = JSON.parse(String(value));
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }
-  function parseObject7(value) {
-    if (value && typeof value === "object" && !Array.isArray(value)) return value;
-    if (!value) return {};
-    try {
-      const parsed = JSON.parse(String(value));
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-  function cleanDetail6(value) {
-    const row = value && typeof value === "object" && !Array.isArray(value) ? value : {};
-    const detail = {
-      label: String(row.label || ""),
-      value: String(row.value || ""),
-      icon: String(row.icon || ""),
-      iconUrl: String(row.iconUrl || row.icon_url || row.iconSrc || row.iconHref || row.iconImage || ""),
-      iconAssetId: String(row.iconAssetId || row.icon_asset_id || row.assetId || row.asset_id || ""),
-      iconAlt: String(row.iconAlt || row.icon_alt || row.alt || ""),
-      description: String(row.description || "")
-    };
-    return Object.fromEntries(Object.entries(detail).filter(([, item2]) => item2 !== ""));
-  }
-  var UibDetailListEditor2 = class extends HTMLElement {
-    static get observedAttributes() {
-      return ["details", "label", "asset-map", "use-asset-picker", "application-key", "api-base-url"];
-    }
-    constructor() {
-      super();
-      this._details = void 0;
-      this.headers = void 0;
-      this.getAuthHeaders = void 0;
-      this._suppressAttributeRender = false;
-      this.attachShadow({ mode: "open" });
-    }
-    connectedCallback() {
-      this.render();
-    }
-    attributeChangedCallback() {
-      if (this.isConnected && !this._suppressAttributeRender) this.render();
-    }
-    get details() {
-      return Array.isArray(this._details) ? this._details : parseDetails4(this.getAttribute("details")).map(cleanDetail6);
-    }
-    set details(value) {
-      this._details = Array.isArray(value) ? value.map(cleanDetail6) : [];
-      this.syncDetailsAttribute(this._details);
-      if (this.isConnected) this.render();
-    }
-    get assetMap() {
-      return parseObject7(this.getAttribute("asset-map"));
-    }
-    syncDetailsAttribute(details) {
-      this._suppressAttributeRender = true;
-      setOrRemoveAttribute(this, "details", JSON.stringify(details.map(cleanDetail6)));
-      this._suppressAttributeRender = false;
-    }
-    emitDetailEvent(type, detail) {
-      this.dispatchEvent(new CustomEvent(type, { bubbles: true, composed: true, detail }));
-    }
-    emitChange(extra = {}) {
-      const details = this.details.map(cleanDetail6);
-      this.emitDetailEvent("change", { oldValue: void 0, newValue: details, details, ...extra });
-      this.emitDetailEvent("uib-detail-list-editor-change", { details, ...extra });
-    }
-    setRows(details, eventType, eventDetail) {
-      this._details = details.map(cleanDetail6);
-      this.syncDetailsAttribute(this._details);
-      this.emitDetailEvent(eventType, { details: this._details, ...eventDetail });
-      this.emitChange(eventDetail);
-      this.render();
-    }
-    collectRows() {
-      const editors = [...this.shadowRoot.querySelectorAll("uib-detail-item-edit[data-index]")];
-      if (!editors.length) return this.details;
-      return editors.map((editor) => cleanDetail6(editor.detail || {}));
-    }
-    updateRow(index, detail) {
-      const previous = this.details;
-      const next = this.collectRows();
-      next[index] = cleanDetail6(detail);
-      this._details = next;
-      this.syncDetailsAttribute(next);
-      this.emitDetailEvent("uib-detail-update", { index, detail: next[index], oldDetail: previous[index], details: next });
-      this.emitChange({ index, detail: next[index] });
-      this.renderPreviewOnly();
-    }
-    updateAssetRow(index, detail, assetDetail = {}) {
-      const previous = this.details;
-      const next = this.collectRows();
-      next[index] = cleanDetail6(detail);
-      this._details = next;
-      this.syncDetailsAttribute(next);
-      const eventDetail = {
-        index,
-        detail: next[index],
-        oldDetail: previous[index],
-        assetId: next[index]?.iconAssetId || "",
-        details: next,
-        ...assetDetail
-      };
-      this.emitDetailEvent("uib-detail-asset-change", eventDetail);
-      this.emitDetailEvent("uib-detail-update", eventDetail);
-      this.emitChange({ index, detail: next[index], assetId: eventDetail.assetId, sourceEvent: assetDetail.sourceEvent });
-      this.renderPreviewOnly();
-    }
-    addDetail() {
-      const next = [...this.collectRows(), { label: "New detail", value: "", iconAssetId: "" }];
-      this.setRows(next, "uib-detail-add", { index: next.length - 1, detail: next[next.length - 1] });
-    }
-    removeDetail(index) {
-      const next = this.collectRows();
-      const removed = next.splice(index, 1)[0];
-      this.setRows(next, "uib-detail-remove", { index, detail: removed });
-    }
-    moveDetail(index, direction) {
-      const next = this.collectRows();
-      const target = Math.max(0, Math.min(next.length - 1, index + direction));
-      if (target === index) return;
-      const [item2] = next.splice(index, 1);
-      next.splice(target, 0, item2);
-      this.setRows(next, "uib-detail-move", { fromIndex: index, toIndex: target, detail: item2 });
-    }
-    renderPreviewOnly() {
-      const preview = this.shadowRoot.querySelector(".preview");
-      if (preview) {
-        preview.innerHTML = `<uib-detail-list details='` + escapeHtml(JSON.stringify(this.details)) + `' asset-map='` + escapeHtml(JSON.stringify(this.assetMap)) + `'></uib-detail-list>`;
-      }
-    }
-    rowMarkup(row, index, count) {
-      const item2 = cleanDetail6(row);
-      const appKey = this.getAttribute("application-key") || "";
-      const baseUrl = this.getAttribute("api-base-url") || "";
-      const useAssetPicker = this.hasAttribute("use-asset-picker") ? " use-asset-picker" : "";
-      return `<article class="row" data-index="` + index + `"><uib-detail-item-edit data-index="` + index + `" index="` + index + `" detail='` + escapeHtml(JSON.stringify(item2)) + `' asset-map='` + escapeHtml(JSON.stringify(this.assetMap)) + `' application-key="` + escapeHtml(appKey) + `" api-base-url="` + escapeHtml(baseUrl) + `" ` + useAssetPicker + ` ></uib-detail-item-edit><div class="actions"><span class="hint">Detail ` + (index + 1) + `</span><span><button class="button" type="button" data-action="move" data-index="` + index + `" data-direction="-1" ` + (index === 0 ? "disabled" : "") + `>Up</button><button class="button" type="button" data-action="move" data-index="` + index + `" data-direction="1" ` + (index === count - 1 ? "disabled" : "") + `>Down</button><button class="button button--danger" type="button" data-action="remove" data-index="` + index + `">Remove</button></span></div></article>`;
-    }
-    configureItemEditors() {
-      this.shadowRoot.querySelectorAll("uib-detail-item-edit[data-index]").forEach((editor) => {
-        editor.headers = typeof this.getAuthHeaders === "function" ? this.getAuthHeaders() : this.headers;
-        editor.getAuthHeaders = this.getAuthHeaders;
-      });
-    }
-    bind() {
-      this.shadowRoot.querySelector('[data-action="add"]')?.addEventListener("click", () => this.addDetail());
-      this.shadowRoot.querySelectorAll('[data-action="remove"]').forEach((button) => {
-        button.addEventListener("click", () => this.removeDetail(Number(button.getAttribute("data-index") || 0)));
-      });
-      this.shadowRoot.querySelectorAll('[data-action="move"]').forEach((button) => {
-        button.addEventListener("click", () => this.moveDetail(Number(button.getAttribute("data-index") || 0), Number(button.getAttribute("data-direction") || 0)));
-      });
-      this.shadowRoot.querySelectorAll("uib-detail-item-edit[data-index]").forEach((editor) => {
-        editor.addEventListener("uib-detail-item-edit-change", (event) => {
-          event.stopPropagation();
-          if (event.detail?.field === "iconAssetId" && event.detail?.sourceEvent) return;
-          const index = Number(editor.getAttribute("data-index") || 0);
-          this.updateRow(index, event.detail?.detail || {});
-        });
-        editor.addEventListener("uib-detail-item-asset-change", (event) => {
-          event.stopPropagation();
-          const index = Number(editor.getAttribute("data-index") || 0);
-          this.updateAssetRow(index, event.detail?.detail || {}, event.detail || {});
-        });
-      });
-      this.configureItemEditors();
-    }
-    render() {
-      const details = this.details;
-      const label = this.getAttribute("label") || "Details";
-      this.shadowRoot.innerHTML = `<style> ` + styles32 + ` </style><section class="editor" part="editor"><div class="toolbar"><div><h3 class="title"> ` + escapeHtml(label) + ` </h3><p class="hint"> Edit detail rows with a dedicated detail item editor. Each item editor includes asset selection when asset picking is enabled. </p></div><button class="button button--primary" type="button" data-action="add"> Add detail </button></div><div class="rows"> ` + (details.length ? details.map((row, index) => this.rowMarkup(row, index, details.length)).join("") : '<div class="empty">No details yet.</div>') + ` </div><div class="preview"><uib-detail-list details='` + escapeHtml(JSON.stringify(details)) + `' asset-map='` + escapeHtml(JSON.stringify(this.assetMap)) + `'></uib-detail-list></div></section>`;
-      this.bind();
-    }
-  };
-  defineUiBaseElement("uib-detail-list-editor", UibDetailListEditor2);
 
   // ../ui-base/packages/ui-base-hero/src/uib-hero-editor.js
   var EDIT_SECTIONS = ["Identity", "Content", "Visual", "Rich Slots"];
@@ -9526,7 +8683,7 @@ ${baseAssetStyles}
       if (this.isConnected) this.render();
     }
     set heroData(value) {
-      const record = normalizeHeroRecord(value && typeof value === "object" ? value : parseObject5(value));
+      const record = normalizeHeroRecord(value && typeof value === "object" ? value : parseObject4(value));
       this.originalRecord = cloneRecord(record);
       this.currentRecord = cloneRecord(record);
       this.state = "clean";
@@ -9548,7 +8705,7 @@ ${baseAssetStyles}
     loadFromAttributes() {
       const raw = this.getAttribute("hero-data") || this.getAttribute("hero-json") || "";
       if (raw) {
-        this.heroData = parseObject5(raw);
+        this.heroData = parseObject4(raw);
         return;
       }
       if (!Object.keys(this.currentRecord || {}).length) this.heroData = createDefaultHeroRecord();
@@ -9925,8 +9082,8 @@ ${baseAssetStyles}
 
   // ../ui-base/packages/ui-base-tour-ui/src/reservations/base-tour-reservation.js
   var DEFAULT_TOAST_DURATION = 4200;
-  var FALSE_VALUES4 = /* @__PURE__ */ new Set(["false", "0", "no", "off"]);
-  var styles33 = `
+  var FALSE_VALUES3 = /* @__PURE__ */ new Set(["false", "0", "no", "off"]);
+  var styles23 = `
 :host{display:block;min-height:100%;color:var(--uib-color-ink,#13294b);font-family:var(--uib-font-family-sans,Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif)}*,*::before,*::after{box-sizing:border-box}.uib-tour-card{position:relative;min-height:100%;display:grid;grid-template-columns:auto minmax(0,1fr);gap:var(--uib-space-4,1rem);overflow:hidden}.uib-tour-card--cancel{--uib-tour-accent:var(--uib-color-danger,#9d2b3a)}.uib-tour-card--find{--uib-tour-accent:var(--uib-color-success,#23634f)}.uib-tour-card--group{--uib-tour-accent:#6e4aa3}.uib-tour-card__icon{display:inline-grid;place-items:center}.uib-tour-card__content{min-width:0;display:grid;gap:var(--uib-space-3,.75rem)}.uib-tour-card__eyebrow,.uib-tour-card__heading,.uib-tour-card__description{margin:0}.uib-tour-card__action-row{display:flex;flex-wrap:wrap;gap:var(--uib-space-3,.75rem);align-items:center}.uib-tour-card__button{font:inherit;cursor:pointer}.uib-tour-card__button:disabled{cursor:not-allowed;opacity:.55}.uib-tour-toast{pointer-events:none;transition:opacity 180ms ease,transform 180ms ease}.uib-tour-toast:not(.uib-tour-toast--visible){transform:translateY(.8rem);opacity:0}.uib-tour-toast--visible{opacity:1;transform:translateY(0)}[hidden]{display:none!important}@media(max-width:540px){.uib-tour-card{grid-template-columns:1fr}.uib-tour-toast{grid-column:1/-1}}
 `;
   function escapeHtml5(value) {
@@ -9947,7 +9104,7 @@ ${baseAssetStyles}
   }
   function enabledBoolean(value) {
     if (value === null) return false;
-    return !FALSE_VALUES4.has(String(value).trim().toLowerCase());
+    return !FALSE_VALUES3.has(String(value).trim().toLowerCase());
   }
   function parseDuration(value) {
     const parsed = Number.parseInt(value, 10);
@@ -10066,7 +9223,7 @@ ${baseAssetStyles}
       const descriptionId = `${this.defaults.action}-description`;
       const toastClass = this._toastVisible ? "uib-tour-toast uib-tour-toast--visible" : "uib-tour-toast";
       const toastText = this._toastMessage || this.toastMessage;
-      this.shadowRoot.innerHTML = `<style> ` + styles33 + ` </style><section class="uib-tour-card uib-tour-card--` + escapeHtml5(this.variant) + `" part="card" aria-labelledby="` + titleId + `" aria-describedby="` + descriptionId + `"><div class="uib-tour-card__icon" part="icon" aria-hidden="true"> ` + escapeHtml5(this.defaults.icon) + ` </div><div class="uib-tour-card__content" part="content"><p class="uib-tour-card__eyebrow" part="eyebrow"> ` + escapeHtml5(this.eyebrow) + ` </p><h3 id="` + titleId + `" class="uib-tour-card__heading" part="heading"> ` + escapeHtml5(this.heading) + ` </h3><p id="` + descriptionId + `" class="uib-tour-card__description" part="description"> ` + escapeHtml5(this.description) + ` </p><div class="uib-tour-card__action-row" part="action-row"><button class="uib-tour-card__button" part="button" type="button" ` + (this.disabled ? "disabled" : "") + `> ` + escapeHtml5(this.actionLabel) + ` </button> ` + (this.disabled ? '<span class="uib-tour-card__disabled-note" part="disabled-note">Action disabled by parent state.</span>' : "") + ` </div></div><div class="` + toastClass + `" part="toast" role="alert" aria-live="assertive" ` + (this._toastVisible ? "" : "hidden") + `> ` + escapeHtml5(toastText) + ` </div></section>`;
+      this.shadowRoot.innerHTML = `<style> ` + styles23 + ` </style><section class="uib-tour-card uib-tour-card--` + escapeHtml5(this.variant) + `" part="card" aria-labelledby="` + titleId + `" aria-describedby="` + descriptionId + `"><div class="uib-tour-card__icon" part="icon" aria-hidden="true"> ` + escapeHtml5(this.defaults.icon) + ` </div><div class="uib-tour-card__content" part="content"><p class="uib-tour-card__eyebrow" part="eyebrow"> ` + escapeHtml5(this.eyebrow) + ` </p><h3 id="` + titleId + `" class="uib-tour-card__heading" part="heading"> ` + escapeHtml5(this.heading) + ` </h3><p id="` + descriptionId + `" class="uib-tour-card__description" part="description"> ` + escapeHtml5(this.description) + ` </p><div class="uib-tour-card__action-row" part="action-row"><button class="uib-tour-card__button" part="button" type="button" ` + (this.disabled ? "disabled" : "") + `> ` + escapeHtml5(this.actionLabel) + ` </button> ` + (this.disabled ? '<span class="uib-tour-card__disabled-note" part="disabled-note">Action disabled by parent state.</span>' : "") + ` </div></div><div class="` + toastClass + `" part="toast" role="alert" aria-live="assertive" ` + (this._toastVisible ? "" : "hidden") + `> ` + escapeHtml5(toastText) + ` </div></section>`;
       applyCssClassToRoot2(this);
       this.shadowRoot.querySelector("button")?.addEventListener("click", () => this.call({ trigger: "button" }));
     }
@@ -10151,7 +9308,7 @@ ${baseAssetStyles}
   registerTourElement("uib-book-group-reservation", UibBookGroupReservation);
 
   // node_modules/@ui-base/forms/src/controls/uib-forms-rich-text.js
-  var styles34 = `
+  var styles24 = `
 ${formControlStyles}
 .rich-text{display:grid;gap:.5rem}.toolbar{display:flex;flex-wrap:wrap;gap:.25rem;padding:.35rem;border:1px solid var(--uib-color-border-strong,#aab8cc);border-radius:var(--uib-radius-md,.75rem);background:var(--uib-color-surface-soft,#f8fbff)}.toolbar__group{display:flex;gap:.15rem;padding-inline-end:.35rem;border-inline-end:1px solid var(--uib-color-border,#d8e0eb)}.toolbar__group:last-child{padding:0;border:0}.tool{min-width:2.2rem;min-height:2.2rem;border:1px solid transparent;border-radius:.4rem;background:transparent;color:var(--uib-color-ink,#13294b);cursor:pointer;font:inherit;font-weight:750}.tool:hover{background:var(--uib-color-surface,#fff);border-color:var(--uib-color-border-strong,#aab8cc)}.tool:focus-visible,.editor:focus-visible,.source:focus-visible{outline:none;box-shadow:var(--uib-focus-ring,0 0 0 4px rgba(23,74,139,.25))}.tool[aria-pressed=true]{border-color:var(--uib-color-primary,#174a8b);background:color-mix(in srgb,var(--uib-color-primary,#174a8b) 13%,white);color:var(--uib-color-primary,#174a8b)}.block-select{min-height:2.2rem;border:1px solid transparent;border-radius:.4rem;background:transparent;color:inherit;font:inherit;cursor:pointer}.editor,.source,.preview{min-height:var(--uib-forms-rich-text-min-height,12rem);padding:var(--uib-forms-control-padding,.75rem);border:1px solid var(--uib-color-border-strong,#aab8cc);border-radius:var(--uib-radius-md,.75rem);background:var(--uib-color-surface,#fff);line-height:1.55}.editor[contenteditable=true]{cursor:text}.editor:empty::before{content:attr(data-placeholder);color:var(--uib-color-muted,#53657f);pointer-events:none}.source{width:100%;resize:vertical;font-family:var(--uib-font-family-mono,ui-monospace,SFMono-Regular,Consolas,monospace);font-size:.875rem}.mode-tabs{display:flex;gap:.2rem}.mode-tab{min-height:2.15rem;padding-inline:.8rem;border:1px solid var(--uib-color-border-strong,#aab8cc);background:var(--uib-color-surface,#fff);color:inherit;cursor:pointer;font:inherit}.mode-tab:first-child{border-radius:.45rem 0 0 .45rem}.mode-tab:last-child{border-radius:0 .45rem .45rem 0}.mode-tab[aria-selected=true]{background:var(--uib-color-primary,#174a8b);border-color:var(--uib-color-primary,#174a8b);color:var(--uib-color-primary-contrast,#fff)}.preview{overflow:auto}.preview uib-rich-text{display:block}.error{color:var(--uib-color-danger,#b4232a);font-size:var(--uib-font-size-sm,.875rem)}:host([disabled]){opacity:.62}.toolbar[aria-disabled=true] .tool,.toolbar[aria-disabled=true] .block-select{cursor:not-allowed}@media(max-width:480px){.toolbar__group{padding-inline-end:.15rem}.tool{min-width:2rem}.block-select{max-width:7rem}}
 `;
@@ -10318,7 +9475,7 @@ ${formControlStyles}
       const toolbarButtons = (items2) => items2.map(([, icon, labelText, command]) => `<button class="tool" type="button" data-command="${command}" aria-label="${labelText}" title="${labelText}" ${disabled ? "disabled" : ""}>${icon}</button>`).join("");
       const inlineCommands = [...commands.slice(0, 3), commands[7], ["clear", "\xD7", "Remove formatting", "removeFormat"], ...commands.slice(-2)];
       const toolbar = this.inline ? `<div class="toolbar" part="toolbar" aria-disabled="${disabled}"><span class="toolbar__group">${toolbarButtons(inlineCommands)}</span></div>` : `<div class="toolbar" part="toolbar" aria-disabled="${disabled}"><span class="toolbar__group">${toolbarButtons(commands.slice(0, 3))}</span><span class="toolbar__group"><select class="block-select" data-block aria-label="Text style" ${disabled ? "disabled" : ""}><option value="p">Paragraph</option><option value="h2">Heading 2</option><option value="h3">Heading 3</option></select></span><span class="toolbar__group">${toolbarButtons(commands.slice(3))}</span></div>`;
-      this.shadowRoot.innerHTML = `<style>${styles34}</style><div class="uib-field rich-text" part="field"><span class="uib-field__label" part="label"><slot name="label"><uib-label for="${inputId}" text="${escapeHtml(label)}"></uib-label></slot>${this.required ? '<span class="uib-field__required" part="required" aria-hidden="true">*</span>' : ""}</span><div class="mode-tabs" role="tablist" aria-label="Rich text mode">${this._modeMarkup()}</div>${this.mode === "visual" ? `${toolbar}<div id="${inputId}" class="editor" part="control editor" data-editor contenteditable="${disabled ? "false" : "true"}" role="textbox" aria-multiline="${!this.inline}" aria-describedby="${escapeHtml(describedBy)}" data-placeholder="${escapeHtml(this.placeholder)}"></div>` : this.mode === "source" ? `<textarea id="${inputId}" class="source" part="control source" data-source aria-describedby="${escapeHtml(describedBy)}" ${disabled ? "disabled" : ""}></textarea>` : `<div class="preview" part="control preview"><uib-rich-text data-preview></uib-rich-text></div>`}${this.help ? `<span id="${helpId}" class="uib-field__help" part="help"><uib-help text="${escapeHtml(this.help)}" mode="${escapeHtml(this.helpMode || "tooltip")}"></uib-help></span>` : ""}${errorId ? `<div id="${errorId}" class="error" part="error">${escapeHtml(errorText)}</div>` : ""}</div>`;
+      this.shadowRoot.innerHTML = `<style>${styles24}</style><div class="uib-field rich-text" part="field"><span class="uib-field__label" part="label"><slot name="label"><uib-label for="${inputId}" text="${escapeHtml(label)}"></uib-label></slot>${this.required ? '<span class="uib-field__required" part="required" aria-hidden="true">*</span>' : ""}</span><div class="mode-tabs" role="tablist" aria-label="Rich text mode">${this._modeMarkup()}</div>${this.mode === "visual" ? `${toolbar}<div id="${inputId}" class="editor" part="control editor" data-editor contenteditable="${disabled ? "false" : "true"}" role="textbox" aria-multiline="${!this.inline}" aria-describedby="${escapeHtml(describedBy)}" data-placeholder="${escapeHtml(this.placeholder)}"></div>` : this.mode === "source" ? `<textarea id="${inputId}" class="source" part="control source" data-source aria-describedby="${escapeHtml(describedBy)}" ${disabled ? "disabled" : ""}></textarea>` : `<div class="preview" part="control preview"><uib-rich-text data-preview></uib-rich-text></div>`}${this.help ? `<span id="${helpId}" class="uib-field__help" part="help"><uib-help text="${escapeHtml(this.help)}" mode="${escapeHtml(this.helpMode || "tooltip")}"></uib-help></span>` : ""}${errorId ? `<div id="${errorId}" class="error" part="error">${escapeHtml(errorText)}</div>` : ""}</div>`;
       const editor = this.shadowRoot.querySelector("[data-editor]");
       const source = this.shadowRoot.querySelector("[data-source]");
       const preview = this.shadowRoot.querySelector("[data-preview]");
@@ -10348,7 +9505,7 @@ ${formControlStyles}
   defineFormControl("uib-forms-rich-text", UibFormsRichText);
 
   // node_modules/@ui-base/forms/src/display/uib-forms-display-field.js
-  var styles35 = `
+  var styles25 = `
 :host{display:block;color:var(--uib-color-ink,#13294b);font-family:var(--uib-font-family-sans,Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif)}*,*::before,*::after{box-sizing:border-box}.uib-forms-display-field{display:grid;gap:var(--uib-forms-display-field-gap,var(--uib-forms-field-gap,.35rem));max-width:100%}.uib-forms-display-field--horizontal,.uib-forms-display-field--auto{grid-template-columns:minmax(8rem,var(--uib-forms-display-field-label-width,12rem)) minmax(0,1fr);align-items:start;column-gap:var(--uib-forms-display-field-column-gap,var(--uib-space-4,1rem))}.uib-forms-display-field__label{display:inline-flex;align-items:center;gap:.35rem;color:var(--uib-color-ink,#13294b);font-weight:850;line-height:1.35}.uib-forms-display-field__value{min-width:0;color:var(--uib-color-ink,#13294b);font:inherit;line-height:1.45;overflow-wrap:anywhere;white-space:pre-wrap}.uib-forms-display-field__help{color:var(--uib-color-muted,#53657f);font-size:var(--uib-font-size-sm,.875rem);line-height:1.4}.uib-forms-display-field--horizontal .uib-forms-display-field__help,.uib-forms-display-field--auto .uib-forms-display-field__help{grid-column:2}@media (max-width:560px){.uib-forms-display-field--auto{grid-template-columns:1fr}.uib-forms-display-field--auto .uib-forms-display-field__help{grid-column:auto}}
 `;
   function normalizedOrientation(value) {
@@ -10428,13 +9585,13 @@ ${formControlStyles}
       const orientation = this.orientation;
       const tooltipHelp = this.help && this.helpMode !== "inline" ? `<span id="` + helpId + `" class="uib-forms-display-field__help" part="help"><uib-help text="` + escapeHtml(this.help) + `" mode="tooltip"></uib-help></span>` : "";
       const help = this.help && this.helpMode === "inline" ? `<span id="` + helpId + `" class="uib-forms-display-field__help" part="help"><uib-help text="` + escapeHtml(this.help) + `" mode="inline"></uib-help></span>` : "";
-      this.shadowRoot.innerHTML = `<style>` + styles35 + `</style><div class="uib-forms-display-field uib-forms-display-field--` + orientation + `" part="field" data-uib-css-class-root><span class="uib-forms-display-field__label" part="label"><slot name="label"><uib-label text="` + escapeHtml(label) + `"></uib-label></slot>` + tooltipHelp + `</span><span class="uib-forms-display-field__value" part="value" ` + (describedBy ? `aria-describedby="${escapeHtml(describedBy)}"` : "") + `>` + escapeHtml(this._formattedValue()) + `</span>` + help + `</div>`;
+      this.shadowRoot.innerHTML = `<style>` + styles25 + `</style><div class="uib-forms-display-field uib-forms-display-field--` + orientation + `" part="field" data-uib-css-class-root><span class="uib-forms-display-field__label" part="label"><slot name="label"><uib-label text="` + escapeHtml(label) + `"></uib-label></slot>` + tooltipHelp + `</span><span class="uib-forms-display-field__value" part="value" ` + (describedBy ? `aria-describedby="${escapeHtml(describedBy)}"` : "") + `>` + escapeHtml(this._formattedValue()) + `</span>` + help + `</div>`;
     }
   };
   defineUiBaseElement("uib-forms-display-field", UibFormsDisplayField);
 
   // node_modules/@ui-base/forms/src/uib-forms-form.js
-  var styles36 = `
+  var styles26 = `
 :host{display:block;color:var(--uib-color-ink,#13294b);font-family:var(--uib-font-family-sans,Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif)}*,*::before,*::after{box-sizing:border-box}.uib-forms-form{display:grid;gap:var(--uib-forms-form-gap,var(--uib-space-4,1rem))}.uib-forms-form__actions{display:flex;gap:.6rem;flex-wrap:wrap}.uib-forms-form__submit{font:inherit;cursor:pointer}.uib-forms-form__submit:focus-visible{outline:none}
 `;
   var UibFormsForm = class extends UibBaseElement {
@@ -10485,7 +9642,7 @@ ${formControlStyles}
     render() {
       const label = this.label || "Form";
       const submitLabel = this.getAttribute("submit-label") || "Submit";
-      this.shadowRoot.innerHTML = `<style> ` + styles36 + ` </style><form class="uib-forms-form" part="form" aria-label="` + escapeHtml(label) + `"><slot></slot><div class="uib-forms-form__actions" part="actions"><slot name="actions"><uib-action-button class="uib-forms-form__submit" part="submit" label="` + escapeHtml(submitLabel) + `" variant="primary" action="submit" action-token="submit" ${this.disabled ? "disabled" : ""}></uib-action-button></slot></div></form>`;
+      this.shadowRoot.innerHTML = `<style> ` + styles26 + ` </style><form class="uib-forms-form" part="form" aria-label="` + escapeHtml(label) + `"><slot></slot><div class="uib-forms-form__actions" part="actions"><slot name="actions"><uib-action-button class="uib-forms-form__submit" part="submit" label="` + escapeHtml(submitLabel) + `" variant="primary" action="submit" action-token="submit" ${this.disabled ? "disabled" : ""}></uib-action-button></slot></div></form>`;
       this.shadowRoot.querySelector("form")?.addEventListener("submit", (event) => this._submit(event));
       this.shadowRoot.querySelector("uib-action-button")?.addEventListener("click", (event) => this._requestSubmit(event));
     }
@@ -10493,7 +9650,7 @@ ${formControlStyles}
   defineUiBaseElement("uib-forms-form", UibFormsForm);
 
   // node_modules/@ui-base/forms/src/layout/uib-forms-field.js
-  var styles37 = `
+  var styles27 = `
 :host{display:block;font-family:var(--uib-font-family-sans,Inter,ui-sans-serif,system-ui)}
 .uib-forms-field{display:grid;gap:var(--uib-forms-field-gap,.35rem)}
 .uib-forms-field__label{display:inline-flex;align-items:center;gap:.35rem;line-height:1.35}
@@ -10507,20 +9664,20 @@ ${formControlStyles}
       const label = this.label || "";
       const tooltipHelp = this.help && this.helpMode !== "inline" ? `<span class="uib-forms-field__help" part="help"><uib-help text="` + escapeHtml(this.help) + `" mode="tooltip"></uib-help></span>` : "";
       const help = this.help && this.helpMode === "inline" ? `<span class="uib-forms-field__help" part="help"><uib-help text="` + escapeHtml(this.help) + `" mode="inline"></uib-help></span>` : "";
-      this.shadowRoot.innerHTML = `<style> ` + styles37 + ` </style><div class="uib-forms-field" part="field"><span class="uib-forms-field__label" part="label"><slot name="label"><uib-label text="` + escapeHtml(label) + `"></uib-label></slot> ` + tooltipHelp + ` </span><slot></slot>` + help + `</div>`;
+      this.shadowRoot.innerHTML = `<style> ` + styles27 + ` </style><div class="uib-forms-field" part="field"><span class="uib-forms-field__label" part="label"><slot name="label"><uib-label text="` + escapeHtml(label) + `"></uib-label></slot> ` + tooltipHelp + ` </span><slot></slot>` + help + `</div>`;
     }
   };
   defineUiBaseElement("uib-forms-field", UibFormsField);
 
   // node_modules/@ui-base/forms/src/layout/uib-forms-input-group.js
-  var styles38 = `:host{display:block}.uib-forms-input-group{display:flex;flex-wrap:wrap;gap:var(--uib-space-2,.5rem);align-items:end}.uib-forms-input-group ::slotted(*){flex:1 1 var(--uib-forms-input-group-item-width,12rem)}`;
+  var styles28 = `:host{display:block}.uib-forms-input-group{display:flex;flex-wrap:wrap;gap:var(--uib-space-2,.5rem);align-items:end}.uib-forms-input-group ::slotted(*){flex:1 1 var(--uib-forms-input-group-item-width,12rem)}`;
   var UibFormsInputGroup = class extends UibBaseElement {
     connectedCallback() {
       if (!this.shadowRoot) this.attachShadow({ mode: "open" });
       this.render();
     }
     render() {
-      this.shadowRoot.innerHTML = `<style> ` + styles38 + ` </style><div class="uib-forms-input-group" part="group"><slot></slot></div>`;
+      this.shadowRoot.innerHTML = `<style> ` + styles28 + ` </style><div class="uib-forms-input-group" part="group"><slot></slot></div>`;
     }
   };
   defineUiBaseElement("uib-forms-input-group", UibFormsInputGroup);

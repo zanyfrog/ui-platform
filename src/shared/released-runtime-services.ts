@@ -3,6 +3,7 @@ import type { ArtifactMetadata, Action } from '@ui-platform/visual-artifacts';
 /** Browser transport over existing Form/service signatures. Server resolves every locator from the admitted release. */
 export function releasedRuntimeServices(options: { releaseId: string; metadata: ArtifactMetadata; request?: typeof fetch }) {
   const request = options.request ?? fetch, m = options.metadata;
+  const presentations = [...(m.dataGrids ?? []), ...(m.collectionQueries ?? []).filter(query => (m.repeaters ?? []).filter(repeat => repeat.node === query.node && repeat.collection === `local.${query.resultState}.rows`).length === 1)];
   const actions: Array<{ locator: string; action: Action }> = [
     ...(m.onLoad ?? []).map((action, i) => ({ locator: `onLoad:${i}`, action })),
     ...(m.events ?? []).flatMap((event, e) => event.actions.map((action, i) => ({ locator: `event:${e}:${i}`, action }))),
@@ -19,17 +20,24 @@ export function releasedRuntimeServices(options: { releaseId: string; metadata: 
   }
   return {
     'dataset.gridQuery': async (input: any) => {
-      const grids = (m.dataGrids ?? []).filter(grid => grid.node === input?.node && grid.datasetId === input?.datasetId);
+      const grids = presentations.filter(grid => grid.node === input?.node && grid.datasetId === input?.datasetId);
       if (grids.length !== 1) return denied();
       const hasSort = input?.fieldId !== undefined || input?.direction !== undefined;
       if (hasSort && (!grids[0]!.columns.some(column => column.fieldId === input?.fieldId && column.sortable) || !['asc', 'desc'].includes(input?.direction))) return denied();
       const filters = input?.filters ?? [];
+      const search = input?.search;
+      if (search !== undefined && (typeof search !== 'string' || !search.length || search.length > 128 || !grids[0]!.search?.enabled)) return denied();
       if (!Array.isArray(filters) || filters.length > 16 || new Set(filters.map((f: any) => f?.fieldId)).size !== filters.length || filters.some((f: any) => { const d = grids[0]!.filters?.find(item => item.enabled && item.fieldId === f?.fieldId); return !d || typeof f.value !== (d.type === 'boolean' ? 'boolean' : 'string') || Object.keys(f).some(key => !['fieldId', 'value'].includes(key)); })) return denied();
-      return send(`grid-query:${grids[0]!.node}`, { ...(hasSort ? { fieldId: input.fieldId, direction: input.direction } : {}), ...(filters.length ? { filters } : {}) });
+      return send(`grid-query:${grids[0]!.node}`, { ...(hasSort ? { fieldId: input.fieldId, direction: input.direction } : {}), ...(filters.length ? { filters } : {}), ...(search !== undefined ? { search } : {}) });
     },
     'dataset.schema': async (input: any) => {
-      const grids = (m.dataGrids ?? []).filter(grid => grid.datasetId === input?.datasetId && grid.node === input?.node);
-      if (grids.length !== 1 || Object.keys(input ?? {}).some(key => !['datasetId', 'node', 'fieldIds', 'includeTypes'].includes(key)) || input.includeTypes !== undefined && input.includeTypes !== true || Boolean(input.includeTypes) !== (grids[0]!.filters ?? []).some(filter => filter.enabled) || JSON.stringify(input.fieldIds) !== JSON.stringify(grids[0]!.columns.map(column => column.fieldId))) return denied();
+      const grids = presentations.filter(grid => grid.datasetId === input?.datasetId && grid.node === input?.node);
+      if (input?.kind === 'binding') {
+        const bindings = (m.bindings ?? []).filter(binding => binding.node === input?.node && binding.recordField?.datasetId === input?.datasetId);
+        if (!bindings.length || Object.keys(input ?? {}).some(key => !['kind', 'datasetId', 'node', 'fieldIds'].includes(key)) || JSON.stringify(input.fieldIds) !== JSON.stringify([...new Set(bindings.map(binding => binding.recordField!.fieldId))])) return denied();
+        return send(`binding-schema:${input.node}`, {});
+      }
+      if (grids.length !== 1 || Object.keys(input ?? {}).some(key => !['datasetId', 'node', 'fieldIds', 'includeTypes'].includes(key)) || input.includeTypes !== undefined && input.includeTypes !== true || Boolean(input.includeTypes) !== ((grids[0]!.filters ?? []).some(filter => filter.enabled) || grids[0]!.search?.enabled === true) || JSON.stringify(input.fieldIds) !== JSON.stringify(grids[0]!.columns.map(column => column.fieldId))) return denied();
       return send(`grid-schema:${grids[0]!.node}`, {});
     },
     'dataset.write': async (input: any) => {

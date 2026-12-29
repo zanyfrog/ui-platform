@@ -14,6 +14,39 @@ const schema = { dataset: { id: 'dataset-1', key: 'people', name: 'People' }, fi
   { id: 'field-2', key: 'active', type: 'boolean' }
 ] };
 
+it('admits schema requests only for saved repeated-field identities', async () => {
+  const metadata:any = {artifactId:'page',bindings:[{node:'name',target:'text',value:'record.firstName',recordField:{datasetId:'dataset-1',fieldId:'field-1',repeaterNode:'repeat',resultState:'people'}}]};
+  const request=vi.fn(async (url:string, init?:RequestInit) => url === '/auth/session' ? {ok:true,json:async()=>({csrf:'csrf'})} : {ok:true,json:async()=>schema});
+  const services=releasedRuntimeServices({releaseId:'release',metadata,request:request as any});
+  await services['dataset.schema']({kind:'binding',datasetId:'dataset-1',node:'name',fieldIds:['field-1']});
+  expect(JSON.parse(String(request.mock.calls[1][1]?.body))).toMatchObject({contract:'binding-schema:name',values:{}});
+  await expect(services['dataset.schema']({kind:'binding',datasetId:'dataset-1',node:'name',fieldIds:['secret']})).rejects.toThrow();
+  await expect(services['dataset.schema']({kind:'binding',datasetId:'other',node:'name',fieldIds:['field-1']})).rejects.toThrow();
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it('sends configured partial text search through the protected Grid service', async () => {
+  const manifest = JSON.parse(readFileSync('node_modules/@ui-base/ui/ui.component.json', 'utf8'));
+  const definition = manifest.components.find((entry: any) => entry.tagName === 'uib-data-grid');
+  const artifact: any = { source: '<uib-data-grid data-uip-node="grid" data-uip-component="@ui-base/ui:uib-data-grid"></uib-data-grid>', css: '', metadata: { schemaVersion: 1, artifactId: 'art_grid', kind: 'page', name: 'grid', displayName: 'Grid', route: '/grid', state: { people: null }, onLoad: [{ kind: 'service', reference: 'dataset.read', resultState: 'people', input: { literal: { datasetId: 'dataset-1' } } }], dataGrids: [{ node: 'grid', datasetId: 'dataset-1', resultState: 'people', columns: [{ fieldId: 'field-1', label: 'Name' }], search: { enabled: true, fieldIds: ['field-1'], placeholder: 'Search names' } }] } };
+  const query = vi.fn(async () => [{ firstName: 'Avery' }]);
+  const instance = mountVisualArtifact(artifact, { components: [], packages: [{ id: definition.identity.componentId, tagName: definition.tagName, definition }], services: { 'dataset.read': async () => [], 'dataset.schema': async () => schema, 'dataset.gridQuery': query }, onError: () => {} });
+  document.body.append(instance.host);
+  await vi.waitFor(() => expect(instance.root.querySelector('uib-forms-textbox[label="Search"]')).not.toBeNull());
+  const search = instance.root.querySelector<any>('uib-forms-textbox[label="Search"]')!;
+  const grid = instance.root.querySelector('uib-data-grid');
+  const input = search.shadowRoot!.querySelector('input')!; input.focus(); input.value = 'ver'; input.setSelectionRange(1, 2); input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  await vi.waitFor(() => expect(query).toHaveBeenCalled());
+  await vi.waitFor(() => expect(instance.root.querySelector('uib-data-grid')?.shadowRoot?.textContent).toContain('Avery'));
+  expect(query.mock.calls.at(-1)?.[0]).toMatchObject({ search: 'ver', query: { where: { or: [{ field: 'firstName', op: 'contains', value: 'ver' }] } } });
+  await vi.waitFor(() => expect(instance.root.querySelector('uib-forms-textbox[label="Search"]')).toBe(search));
+  expect(instance.root.querySelector('uib-data-grid')).toBe(grid);
+  expect(search.shadowRoot!.querySelector('input')).toBe(input);
+  expect(search.shadowRoot!.activeElement).toBe(input);
+  expect([input.selectionStart, input.selectionEnd]).toEqual([1, 2]);
+  instance.destroy();
+});
+
 it('uses a configured Boolean filter with the protected query and can clear it', async () => {
   const manifest = JSON.parse(readFileSync('node_modules/@ui-base/ui/ui.component.json', 'utf8'));
   const definition = manifest.components.find((entry: any) => entry.tagName === 'uib-data-grid');
@@ -65,7 +98,10 @@ it('synchronizes the Grid after the Form selector reads a record', async () => {
   const form: any = { metadata: { schemaVersion: 1, artifactId: 'art_form', componentId: 'cmp_platform_form', kind: 'component', name: 'form', displayName: 'Form', capabilities: ['visual','form'], modes: { default: 'public', overrides: { public: {} } }, public: { properties: { operation: { type: 'string', default: 'edit' }, recordSelectorLabel: { type: 'string', default: 'firstName' } }, events: {}, slots: [] }, form: { node: 'form', datasetId: 'dataset-1', primaryKey: 'id', fields: [{ id: 'name', node: 'name', key: 'firstName', datasetFieldId: 'field-1', type: 'string', visible: true, editable: true }], submit: { service: 'dataset.write', readService: 'dataset.read' } }, state: {} }, source: '<section data-uip-node="content"><uib-forms-form data-uip-node="form"><uib-forms-textbox data-uip-node="name"></uib-forms-textbox></uib-forms-form><p data-uip-node="submit-error"></p></section>', css: '' };
   const rows = [{ id: 'one', firstName: 'Avery' }, { id: 'two', firstName: 'Jordan' }];
   const page: any = { source: '<uib-data-grid data-uip-node="grid" data-uip-component="@ui-base/ui:uib-data-grid" selection-key="id"></uib-data-grid><uip-component data-uip-node="target" data-uip-component="cmp_platform_form"></uip-component>', css: '', metadata: { schemaVersion: 1, artifactId: 'art_page', kind: 'page', name: 'page', displayName: 'Page', route: '/page', state: { people: null }, onLoad: [{ kind: 'service', reference: 'dataset.read', resultState: 'people', input: { literal: { datasetId: 'dataset-1' } } }], dataGrids: [{ node: 'grid', datasetId: 'dataset-1', resultState: 'people', columns: [{ fieldId: 'field-1', label: 'Name' }] }], events: [{ node: 'grid', event: 'uib-record-select', actions: [{ kind: 'form-load-record', target: 'target' }] }] } };
-  const instance = mountVisualArtifact(page, { components: [form], packages: [{ id: definition.identity.componentId, tagName: definition.tagName, definition }], services: { 'dataset.read': async (q: any) => q.where ? rows.filter(row => row.id === q.where.value) : rows, 'dataset.schema': async () => schema, 'dataset.write': async () => ({ success: true }) } });
+  page.metadata.dataGrids[0].columns.push({ fieldId: 'field-2', label: 'Active' });
+  page.metadata.dataGrids[0].filters = [{ fieldId: 'field-2', label: 'Active', type: 'boolean', enabled: true }];
+  const query = vi.fn(async () => rows);
+  const instance = mountVisualArtifact(page, { components: [form], packages: [{ id: definition.identity.componentId, tagName: definition.tagName, definition }], services: { 'dataset.read': async (q: any) => q.where ? rows.filter(row => row.id === q.where.value) : rows, 'dataset.schema': async () => schema, 'dataset.write': async () => ({ success: true }), 'dataset.gridQuery': query } });
   document.body.append(instance.host);
   await vi.waitFor(() => expect(instance.root.querySelector('uib-data-grid')?.shadowRoot?.querySelectorAll('tbody button').length).toBe(2));
   const child = instance.root.querySelector<HTMLElement>('[data-uip-node="target"]')!;
@@ -73,6 +109,18 @@ it('synchronizes the Grid after the Form selector reads a record', async () => {
   const selector = child.shadowRoot!.querySelector<any>('uib-forms-select')!; selector.value = 'two'; selector.dispatchEvent(new CustomEvent('uib-forms-select-change', { bubbles: true, composed: true }));
   await vi.waitFor(() => expect(instance.root.querySelector('uib-data-grid')?.getAttribute('selected-identity')).toBe('two'));
   expect(instance.root.querySelector('uib-data-grid')?.shadowRoot?.querySelectorAll('tbody button')[1].getAttribute('aria-pressed')).toBe('true');
+  const existingInput = child.shadowRoot!.querySelector('uib-forms-textbox');
+  const nativeInput = existingInput!.shadowRoot!.querySelector('input')!;
+  nativeInput.focus(); nativeInput.value = 'Jordan draft'; nativeInput.setSelectionRange(1, 5);
+  nativeInput.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  const filter = instance.root.querySelector<any>('uib-forms-select[label="Active"]')!; filter.value = 'true';
+  await vi.waitFor(() => expect(query).toHaveBeenCalled());
+  await vi.waitFor(() => expect(instance.root.querySelector('uib-data-grid')?.getAttribute('selected-identity')).toBe('two'));
+  expect(child.shadowRoot!.querySelector('uib-forms-textbox')).toBe(existingInput);
+  expect(existingInput!.shadowRoot!.querySelector('input')).toBe(nativeInput);
+  expect(nativeInput.value).toBe('Jordan draft');
+  expect(existingInput!.shadowRoot!.activeElement).toBe(nativeInput);
+  expect([nativeInput.selectionStart, nativeInput.selectionEnd]).toEqual([1, 5]);
   instance.destroy();
 });
 
@@ -92,6 +140,11 @@ it('authors ordered columns using permanent IDs and authorized Dataset metadata'
   draw(); await click('Load grid Dataset fields'); await click('Add grid column'); draw();
   parent.querySelector<HTMLSelectElement>('[aria-label="Grid field"]')!.value = 'field-2'; await click('Add grid column'); draw();
   expect(metadata.dataGrids[0].columns).toEqual([{ fieldId: 'field-1', label: 'firstName' }, { fieldId: 'field-2', label: 'active' }]);
+  const searchEnabled = parent.querySelector<HTMLInputElement>('[aria-label="Enable search"]')!; searchEnabled.checked = true;
+  const searchName = parent.querySelector<HTMLInputElement>('[aria-label="Search firstName"]')!; searchName.checked = true;
+  parent.querySelector<HTMLInputElement>('[aria-label="Search placeholder"]')!.value = 'Find a person';
+  await click('Apply search settings'); draw();
+  expect(metadata.dataGrids[0].search).toEqual({ enabled: true, fieldIds: ['field-1'], placeholder: 'Find a person' });
   parent.querySelector<HTMLSelectElement>('[aria-label="Grid field"]')!.value = 'field-2'; await click('Add filter for Grid field'); draw();
   expect(metadata.dataGrids[0].filters).toEqual([{ fieldId: 'field-2', label: 'active', type: 'boolean', enabled: true }]);
   const sortable = parent.querySelector<HTMLInputElement>('[aria-label="Column 1 sortable"]')!; sortable.checked = true; sortable.dispatchEvent(new Event('change')); draw();

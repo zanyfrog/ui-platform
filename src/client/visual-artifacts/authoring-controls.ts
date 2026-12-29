@@ -43,7 +43,7 @@ function expressionControl(parent: HTMLElement, label: string, initial?: Express
 }
 export interface AuthoringOptions {
   metadata: ArtifactMetadata; node?: string; bindingTargets?: string[]; fieldBindingTargets?: string[]; events?: string[]; slots?: string[]; formTargets?: Array<{ id: string; label: string }>;
-  repeatScope?: { item: string; resultState: string };
+  repeatScope?: { item: string; resultState: string; repeaterNode?: string };
   dataGrid?: boolean;
   change: (edit: (metadata: ArtifactMetadata) => void) => void;
   slot?: { value: string; choices: string[]; change(value: string): void };
@@ -77,7 +77,7 @@ export function compositionAuthoring(parent: HTMLElement, options: AuthoringOpti
     slot.onchange = () => options.slot!.change(slot.value);
   }
   if (options.slots?.length) parent.append(el('p', `Declared slots: ${options.slots.join(', ')}. Insert a child and assign its slot.`));
-  if (options.dataGrid) dataGridControls(parent, options);
+  if (options.dataGrid || metadata.repeaters?.some(item => item.node === node)) dataGridControls(parent, options);
   const binding = el('fieldset'); binding.append(el('legend', 'Instance binding')); binding.dataset.inspectorGroup = 'bindings'; parent.append(binding);
   datasetFieldBinding(binding, options);
   repeatedFieldBinding(binding, options);
@@ -114,7 +114,7 @@ export function compositionAuthoring(parent: HTMLElement, options: AuthoringOpti
   const events = el('fieldset'); events.append(el('legend', 'Event action')); events.dataset.inspectorGroup = 'events'; parent.append(events);
   if (!options.events?.length) { events.append(el('p', 'No public event metadata is declared for this Component.')); return; }
   const draft = options.draft ?? {};
-  const event = choice(events, 'Action event', options.events.map(v => [v, v === 'uib-record-select' ? 'Record selected' : v]), draft.event); event.onchange = () => { draft.event = event.value; };
+  const event = choice(events, 'Action event', options.events.map(v => [v, v === 'uib-record-select' || v === 'uib-card-select' ? 'Record selected' : v]), draft.event); event.onchange = () => { draft.event = event.value; };
   const kind = choice(events, 'Action kind', [['form-submit', 'Submit Form'], ['form-reset', 'Reset Form'], ['form-load-record', 'Load selected record into Form'], ['navigate', 'Navigate'], ['set', 'Set local state'], ['emit', 'Emit public event'], ['query', 'Protected Dataset query'], ['service', 'Existing Dataset service'], ['record-delete', 'Protected single-record delete'], ['workflow', 'Run approved Workflow']], draft.kind);
   const details = el('div'); events.append(details);
   const render = () => {
@@ -123,7 +123,7 @@ export function compositionAuthoring(parent: HTMLElement, options: AuthoringOpti
     if (kind.value === 'form-submit' || kind.value === 'form-reset' || kind.value === 'form-load-record') {
       const target = choice(details, 'Target Form', (options.formTargets ?? []).map(form => [form.id, form.label]));
       if (!options.formTargets?.length) details.append(el('p', 'Insert a supported Form on this Page first.'));
-      add(() => { if (!target.value) throw new Error('Choose a Form on this Page.'); if (kind.value === 'form-load-record' && (event.value !== 'uib-record-select' || !metadata.dataGrids?.some(grid => grid.node === node))) throw new Error('Choose Record selected on a configured Data Grid.'); return { kind: kind.value as 'form-submit' | 'form-reset' | 'form-load-record', target: target.value }; }); return;
+      add(() => { if (!target.value) throw new Error('Choose a Form on this Page.'); if (kind.value === 'form-load-record' && !((event.value === 'uib-record-select' && metadata.dataGrids?.some(grid => grid.node === node)) || (event.value === 'uib-card-select' && options.repeatScope?.repeaterNode))) throw new Error('Choose Record selected on a configured Data Grid or a Card inside a Repeater.'); return { kind: kind.value as 'form-submit' | 'form-reset' | 'form-load-record', target: target.value }; }); return;
     }
     if (kind.value === 'workflow') {
       const selected = choice(details, 'Workflow', (draft.workflows ?? []).map(w => [w.id, w.displayName]));
@@ -174,53 +174,64 @@ export function compositionAuthoring(parent: HTMLElement, options: AuthoringOpti
 }
 
 function dataGridControls(parent: HTMLElement, options: AuthoringOptions) {
-  const group = el('fieldset'); group.dataset.inspectorGroup = 'bindings'; group.append(el('legend', 'Data Grid columns')); parent.append(group);
-  const current = options.metadata.dataGrids?.find(grid => grid.node === options.node);
-  const queries = (options.metadata.onLoad ?? []).filter((action): action is QueryAction => action.kind === 'service' && action.reference === 'dataset.read' && !!action.resultState && !!queryInput(action)?.datasetId);
-  const query = choice(group, 'Grid query', queries.map(item => [item.resultState!, item.resultState!]), current?.resultState);
+  const key = options.dataGrid ? 'dataGrids' : 'collectionQueries';
+  const group = el('fieldset'); group.dataset.inspectorGroup = 'bindings'; group.append(el('legend', options.dataGrid ? 'Data Grid columns' : 'Repeated collection query controls')); parent.append(group);
+  const current = options.metadata[key]?.find(grid => grid.node === options.node);
+  const repeated = !options.dataGrid && options.metadata.repeaters?.find(item => item.node === options.node);
+  const queries = (options.metadata.onLoad ?? []).filter((action): action is QueryAction => action.kind === 'service' && action.reference === 'dataset.read' && !!action.resultState && !!queryInput(action)?.datasetId && (!repeated || repeated.collection === `local.${action.resultState}.rows`));
+  const query = choice(group, options.dataGrid ? 'Grid query' : 'Collection query', queries.map(item => [item.resultState!, item.resultState!]), current?.resultState);
   const fieldArea = el('div'); group.append(fieldArea);
   let field: HTMLSelectElement;
   const selectedQuery = () => queries.find(item => item.resultState === query.value);
   const available = () => { const action = selectedQuery(); return action ? options.draft?.datasets?.find(item => item.appliedSchema?.dataset.id === queryInput(action)?.datasetId)?.appliedSchema?.fields ?? [] : []; };
-  const draw = () => { fieldArea.replaceChildren(); field = choice(fieldArea, 'Grid field', available().map(item => [item.id, item.key])); if (!field.options.length) fieldArea.append(el('p', 'Load authorized Dataset fields for an existing query.')); };
+  const draw = () => { fieldArea.replaceChildren(); field = choice(fieldArea, options.dataGrid ? 'Grid field' : 'Collection field', available().map(item => [item.id, item.key])); if (!field.options.length) fieldArea.append(el('p', 'Load authorized Dataset fields for an existing query.')); };
   query.onchange = draw; draw();
-  button(group, 'Load grid Dataset fields', async () => { (options.draft ??= {}).datasets = (await options.datasets()).filter(item => item.appliedSchema); draw(); }, options.error);
-  button(group, 'Add grid column', () => {
+  button(group, options.dataGrid ? 'Load grid Dataset fields' : 'Load collection Dataset fields', async () => { (options.draft ??= {}).datasets = (await options.datasets()).filter(item => item.appliedSchema); draw(); }, options.error);
+  button(group, options.dataGrid ? 'Add grid column' : 'Add query field', () => {
     const action = selectedQuery(), datasetId = action && queryInput(action)?.datasetId, chosen = available().find(item => item.id === field.value);
     if (typeof datasetId !== 'string' || !chosen || !action?.resultState) throw new Error('Select an authorized Dataset query and field.');
-    options.change(metadata => { const old = metadata.dataGrids?.find(grid => grid.node === options.node); if (old && (old.datasetId !== datasetId || old.resultState !== action.resultState)) throw new Error('Remove existing columns before switching the query.'); const grid = old ?? { node: options.node!, datasetId, resultState: action.resultState!, columns: [] }; if (grid.columns.some(column => column.fieldId === chosen.id)) throw new Error('This field is already a column.'); grid.columns.push({ fieldId: chosen.id, label: chosen.key }); if (!old) (metadata.dataGrids ??= []).push(grid); });
+    options.change(metadata => { const old = metadata[key]?.find(grid => grid.node === options.node); if (old && (old.datasetId !== datasetId || old.resultState !== action.resultState)) throw new Error('Remove existing columns before switching the query.'); const grid = old ?? { node: options.node!, datasetId, resultState: action.resultState!, columns: [] }; if (grid.columns.some(column => column.fieldId === chosen.id)) throw new Error('This field is already a column.'); grid.columns.push({ fieldId: chosen.id, label: chosen.key }); if (!old) (metadata[key] ??= []).push(grid); });
   }, options.error);
   for (const [index, column] of (current?.columns ?? []).entries()) {
     const row = el('div'); group.append(row);
     const name = textControl(row, `Column ${index + 1} heading`, column.label);
-    name.onchange = () => options.change(metadata => { const item = metadata.dataGrids?.find(grid => grid.node === options.node)?.columns[index]; if (item) item.label = name.value; });
+    name.onchange = () => options.change(metadata => { const item = metadata[key]?.find(grid => grid.node === options.node)?.columns[index]; if (item) item.label = name.value; });
     const sortable = textControl(row, `Column ${index + 1} sortable`); sortable.type = 'checkbox'; sortable.checked = column.sortable === true;
-    sortable.onchange = () => options.change(metadata => { const grid = metadata.dataGrids?.find(item => item.node === options.node); const item = grid?.columns[index]; if (item) { item.sortable = sortable.checked; if (!sortable.checked && grid?.defaultSort?.fieldId === item.fieldId) delete grid.defaultSort; } });
-    if (index > 0) button(row, `Move column ${index + 1} up`, () => options.change(metadata => { const columns = metadata.dataGrids?.find(grid => grid.node === options.node)?.columns; if (columns) [columns[index - 1], columns[index]] = [columns[index], columns[index - 1]]; }), options.error);
-    button(row, `Remove column ${index + 1}`, () => options.change(metadata => { const grid = metadata.dataGrids?.find(item => item.node === options.node); if (!grid) return; const [removed] = grid.columns.splice(index, 1); if (grid.defaultSort?.fieldId === removed?.fieldId) delete grid.defaultSort; if (grid.filters) grid.filters = grid.filters.filter(filter => filter.fieldId !== removed?.fieldId); if (!grid.columns.length) metadata.dataGrids = metadata.dataGrids?.filter(item => item !== grid); }), options.error);
+    sortable.onchange = () => options.change(metadata => { const grid = metadata[key]?.find(item => item.node === options.node); const item = grid?.columns[index]; if (item) { item.sortable = sortable.checked; if (!sortable.checked && grid?.defaultSort?.fieldId === item.fieldId) delete grid.defaultSort; } });
+    if (index > 0) button(row, `Move column ${index + 1} up`, () => options.change(metadata => { const columns = metadata[key]?.find(grid => grid.node === options.node)?.columns; if (columns) [columns[index - 1], columns[index]] = [columns[index], columns[index - 1]]; }), options.error);
+    button(row, `Remove column ${index + 1}`, () => options.change(metadata => { const grid = metadata[key]?.find(item => item.node === options.node); if (!grid) return; const [removed] = grid.columns.splice(index, 1); if (grid.defaultSort?.fieldId === removed?.fieldId) delete grid.defaultSort; if (grid.filters) grid.filters = grid.filters.filter(filter => filter.fieldId !== removed?.fieldId); if (grid.search) { grid.search.fieldIds = grid.search.fieldIds.filter(id => id !== removed?.fieldId); if (!grid.search.fieldIds.length) grid.search.enabled = false; } if (!grid.columns.length) metadata[key] = metadata[key]?.filter(item => item !== grid); }), options.error);
   }
   if (current?.columns.some(column => column.sortable)) {
     const initial = choice(group, 'Default sort column', [['', 'None'], ...current.columns.filter(column => column.sortable).map(column => [column.fieldId, column.label] as [string, string])], current.defaultSort?.fieldId ?? '');
     const direction = choice(group, 'Default sort direction', [['asc', 'Ascending'], ['desc', 'Descending']], current.defaultSort?.direction ?? 'asc');
-    button(group, 'Set default sort', () => options.change(metadata => { const grid = metadata.dataGrids?.find(item => item.node === options.node); if (!grid) return; if (!initial.value) delete grid.defaultSort; else if (grid.columns.some(column => column.fieldId === initial.value && column.sortable)) grid.defaultSort = { fieldId: initial.value, direction: direction.value as 'asc' | 'desc' }; }), options.error);
+    button(group, 'Set default sort', () => options.change(metadata => { const grid = metadata[key]?.find(item => item.node === options.node); if (!grid) return; if (!initial.value) delete grid.defaultSort; else if (grid.columns.some(column => column.fieldId === initial.value && column.sortable)) grid.defaultSort = { fieldId: initial.value, direction: direction.value as 'asc' | 'desc' }; }), options.error);
   }
   if (current) {
-    const filterArea = el('fieldset'); filterArea.append(el('legend', 'Grid equality filters')); group.append(filterArea);
-    button(filterArea, 'Add filter for Grid field', () => {
+    const searchArea = el('fieldset'); searchArea.append(el('legend', 'Text search'), el('p', 'Match part of a value, ignoring case. Load Dataset fields to choose text columns.')); group.append(searchArea);
+    const searchEnabled = textControl(searchArea, 'Enable search'); searchEnabled.type = 'checkbox'; searchEnabled.checked = current.search?.enabled === true;
+    const placeholder = textControl(searchArea, 'Search placeholder', current.search?.placeholder ?? 'Search');
+    const searchChecks = current.columns.map(column => { const input = textControl(searchArea, `Search ${column.label}`); input.type = 'checkbox'; input.checked = current.search?.fieldIds.includes(column.fieldId) ?? false; return { column, input }; });
+    button(searchArea, 'Apply search settings', () => {
+      const ids = searchChecks.filter(item => item.input.checked).map(item => item.column.fieldId);
+      if (searchEnabled.checked && (!ids.length || ids.some(id => !available().some(field => field.id === id && ['string', 'text'].includes(field.type))))) throw new Error('Load Dataset fields and select at least one text column.');
+      options.change(metadata => { const grid = metadata[key]!.find(item => item.node === options.node)!; grid.search = { enabled: searchEnabled.checked, fieldIds: ids, placeholder: placeholder.value }; });
+    }, options.error);
+    const filterArea = el('fieldset'); filterArea.append(el('legend', 'Equality filters')); group.append(filterArea);
+    button(filterArea, options.dataGrid ? 'Add filter for Grid field' : 'Add filter for collection field', () => {
       const selected = available().find(item => item.id === field.value);
-      if (!selected || !current.columns.some(column => column.fieldId === selected.id) || !['boolean', 'string', 'text'].includes(selected.type)) throw new Error('Load Dataset fields and select a Boolean or text Grid column.');
-      options.change(metadata => { const grid = metadata.dataGrids!.find(item => item.node === options.node)!; if ((grid.filters ?? []).some(item => item.fieldId === selected.id)) throw new Error('This field already has a filter.'); (grid.filters ??= []).push({ fieldId: selected.id, label: grid.columns.find(column => column.fieldId === selected.id)!.label, type: selected.type === 'boolean' ? 'boolean' : 'text', enabled: true }); });
+      if (!selected || !current.columns.some(column => column.fieldId === selected.id) || !['boolean', 'string', 'text'].includes(selected.type)) throw new Error('Load Dataset fields and select a configured Boolean or text field.');
+      options.change(metadata => { const grid = metadata[key]!.find(item => item.node === options.node)!; if ((grid.filters ?? []).some(item => item.fieldId === selected.id)) throw new Error('This field already has a filter.'); (grid.filters ??= []).push({ fieldId: selected.id, label: grid.columns.find(column => column.fieldId === selected.id)!.label, type: selected.type === 'boolean' ? 'boolean' : 'text', enabled: true }); });
     }, options.error);
     for (const [index, filter] of (current.filters ?? []).entries()) {
       const row = el('div'); filterArea.append(row);
       const label = textControl(row, `Filter ${index + 1} label`, filter.label);
-      label.onchange = () => options.change(metadata => { metadata.dataGrids!.find(item => item.node === options.node)!.filters![index]!.label = label.value; });
+      label.onchange = () => options.change(metadata => { metadata[key]!.find(item => item.node === options.node)!.filters![index]!.label = label.value; });
       const enabled = textControl(row, `Filter ${index + 1} enabled`); enabled.type = 'checkbox'; enabled.checked = filter.enabled;
-      enabled.onchange = () => options.change(metadata => { metadata.dataGrids!.find(item => item.node === options.node)!.filters![index]!.enabled = enabled.checked; });
+      enabled.onchange = () => options.change(metadata => { metadata[key]!.find(item => item.node === options.node)!.filters![index]!.enabled = enabled.checked; });
       row.append(el('p', `${filter.type === 'boolean' ? 'Boolean' : 'Text'} — equals`));
       const initial = filter.type === 'boolean' ? choice(row, `Filter ${index + 1} default`, [['', 'All'], ['true', 'True'], ['false', 'False']], filter.defaultValue === undefined ? '' : String(filter.defaultValue)) : textControl(row, `Filter ${index + 1} default`, String(filter.defaultValue ?? ''));
-      button(row, `Set filter ${index + 1} default`, () => options.change(metadata => { const target = metadata.dataGrids!.find(item => item.node === options.node)!.filters![index]!; if (!initial.value) delete target.defaultValue; else target.defaultValue = target.type === 'boolean' ? initial.value === 'true' : initial.value; }), options.error);
-      button(row, `Remove filter ${index + 1}`, () => options.change(metadata => { metadata.dataGrids!.find(item => item.node === options.node)!.filters!.splice(index, 1); }), options.error);
+      button(row, `Set filter ${index + 1} default`, () => options.change(metadata => { const target = metadata[key]!.find(item => item.node === options.node)!.filters![index]!; if (!initial.value) delete target.defaultValue; else target.defaultValue = target.type === 'boolean' ? initial.value === 'true' : initial.value; }), options.error);
+      button(row, `Remove filter ${index + 1}`, () => options.change(metadata => { metadata[key]!.find(item => item.node === options.node)!.filters!.splice(index, 1); }), options.error);
     }
   }
 }
@@ -235,17 +246,24 @@ function repeatedFieldBinding(parent: HTMLElement, options: AuthoringOptions) {
   group.append(el('p', `Choose a field from the authorized ${scope.resultState} query for each repeated record.`));
   const current = options.metadata.bindings?.find(binding => binding.node === options.node && targets.includes(binding.target) && typeof binding.value === 'string' && binding.value.startsWith(`${scope.item}.`));
   const currentKey = current && typeof current.value === 'string' ? current.value.slice(scope.item.length + 1) : undefined;
-  const target = choice(group, 'Repeated record property', targets.map(value => [value, value]), current?.target);
+  const friendly = (value: string) => value.replace(/^(?:setting|property|attribute):/, '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/^./, char => char.toUpperCase());
+  const currentDescription = el('p'); if (currentKey && current) group.append(currentDescription);
+  const target = choice(group, 'Repeated record property', targets.map(value => [value, friendly(value)]), current?.target);
   const area = el('div'); group.append(area);
   let field: HTMLSelectElement;
   const fields = () => options.draft?.datasets?.find(item => item.appliedSchema?.dataset.id === queryInput(query)?.datasetId)?.appliedSchema?.fields.filter(item => ['string', 'text', 'id', ...(target.value === 'text' ? ['number', 'boolean'] : [])].includes(item.type) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(item.key) && !['constructor', 'prototype', '__proto__'].includes(item.key)) ?? [];
-  const draw = () => { area.replaceChildren(); const available = fields(); field = choice(area, 'Repeated record field', available.map(item => [item.id, item.key]), available.find(item => item.key === currentKey && target.value === current?.target)?.id); if (!field.options.length) area.append(el('p', 'Load authorized Dataset metadata; no compatible fields are available yet.')); };
+  const draw = () => { const previous = field?.value; area.replaceChildren(); const available = fields(); field = choice(area, 'Repeated record field', available.map(item => [item.id, friendly(item.key)]), (target.value === current?.target ? current?.recordField?.fieldId ?? available.find(item => item.key === currentKey)?.id : undefined) ?? previous); if (current && currentKey) { const bound = current.recordField ? available.find(item => item.id === current.recordField!.fieldId)?.key : currentKey; currentDescription.textContent = bound ? `Currently bound: ${friendly(current.target)} to ${friendly(bound)} for each record.` : 'The saved field is unavailable. Check Dataset access and refresh.'; } if (!field.options.length) area.append(el('p', 'No compatible authorized fields are available. Refresh fields or check Dataset access.')); };
   target.onchange = draw; draw();
-  button(group, 'Load repeated Dataset fields', async () => { (options.draft ??= {}).datasets = (await options.datasets()).filter(item => item.appliedSchema); draw(); }, options.error);
+  const feedback = el('p'); feedback.setAttribute('role', 'status'); group.append(feedback);
+  const load = async () => { feedback.textContent = 'Loading authorized fields…'; try { (options.draft ??= {}).datasets = (await options.datasets()).filter(item => item.appliedSchema); if (!group.isConnected) return; draw(); feedback.textContent = fields().length ? '' : 'No compatible fields were found for this query.'; } catch (cause) { if (group.isConnected) feedback.textContent = 'Could not load fields. Check Dataset access and refresh.'; options.error(cause); } };
+  button(group, 'Refresh Dataset fields', load, options.error);
+  if (!options.draft?.datasets) void load();
   button(group, 'Bind repeated record field', () => {
     const selected = fields().find(item => item.id === field.value);
     if (!selected || !targets.includes(target.value)) throw new Error('Choose an authorized, compatible Dataset field.');
-    options.change(metadata => { metadata.bindings = [...(metadata.bindings ?? []).filter(item => !(item.node === options.node && item.target === target.value)), { node: options.node!, target: target.value, value: `${scope.item}.${selected.key}` }]; });
+    const datasetId = queryInput(query)?.datasetId;
+    if (!scope.repeaterNode || typeof datasetId !== 'string') throw new Error('Select a configured Repeater with an authorized Dataset query.');
+    options.change(metadata => { metadata.bindings = [...(metadata.bindings ?? []).filter(item => !(item.node === options.node && item.target === target.value)), { node: options.node!, target: target.value, value: `${scope.item}.${selected.key}`, recordField: { datasetId, fieldId: selected.id, repeaterNode: scope.repeaterNode!, resultState: scope.resultState } }]; });
   }, options.error);
 }
 
@@ -387,9 +405,29 @@ function editableQuery(action: QueryAction) {
 function queryControls(parent: HTMLElement, options: AuthoringOptions, save: (action: QueryAction) => void, existing?: QueryAction) {
   const draft = options.draft ??= {};
   const preset = queryInput(existing);
-  const datasets = (draft.datasets ?? []).filter(item => item.appliedSchema);
+  let datasets = (draft.datasets ?? []).filter(item => item.appliedSchema);
   const dataset = choice(parent, 'Query Dataset', datasets.map(item => [item.appliedSchema!.dataset.id, item.name ?? item.appliedSchema!.dataset.name]),preset?.datasetId);
-  button(parent, 'Load applied query Datasets', async () => { draft.datasets = (await options.datasets()).filter(item => item.appliedSchema); options.refresh?.(); }, options.error);
+  const datasetStatus = el('p'); datasetStatus.setAttribute('role', 'status'); parent.append(datasetStatus);
+  const refreshDatasets = async () => {
+    datasetStatus.textContent = 'Loading authorized Datasets…';
+    try {
+      const available = (await options.datasets()).filter(item => item.appliedSchema);
+      draft.datasets = available;
+      if (!dataset.isConnected) return;
+      datasets = available;
+      const previous = dataset.value || preset?.datasetId;
+      dataset.replaceChildren(...available.map(item => new Option(item.name ?? item.appliedSchema!.dataset.name, item.appliedSchema!.dataset.id)));
+      if (previous && !available.some(item => item.appliedSchema!.dataset.id === previous)) dataset.add(new Option('Previous Dataset is unavailable', previous));
+      dataset.value = previous || available[0]?.appliedSchema?.dataset.id || '';
+      render(true);
+      datasetStatus.textContent = available.length ? '' : 'No applied Datasets are available. Apply a Dataset or check your access, then refresh.';
+    } catch (cause) {
+      if (dataset.isConnected) datasetStatus.textContent = 'Could not load Datasets. Check your session and Dataset access, then refresh.';
+      options.error(cause);
+    }
+  };
+  button(parent, 'Refresh Datasets', refreshDatasets, options.error);
+  if (!draft.datasets) void refreshDatasets();
   if (preset?.datasetId && !datasets.some(item => item.appliedSchema!.dataset.id === preset.datasetId)) {
     dataset.add(new Option('Previous Dataset is unavailable',preset.datasetId));
     dataset.value = preset.datasetId;

@@ -5,6 +5,7 @@ export interface GridQueryOptions {
   sort?: { fieldId: string; direction: 'asc' | 'desc' };
   filter?: { fieldId: string; value: string | boolean };
   filters?: Array<{ fieldId: string; value: string | boolean }>;
+  search?: { fieldIds: string[]; value: string };
 }
 export function gridQuery(base: Record<string, unknown>, fields: GridQueryField[], options: GridQueryOptions): Record<string, unknown> {
   if (!base || typeof base.datasetId !== 'string' || !base.datasetId || !Array.isArray(fields)) throw new Error('A protected Dataset query is required.');
@@ -24,6 +25,12 @@ export function gridQuery(base: Record<string, unknown>, fields: GridQueryField[
     if ((typeof item.value !== 'string' && typeof item.value !== 'boolean') || typeof item.value === 'string' && item.value.length > 512) throw new Error('Unsupported filter value.');
     const filter = { field: key(item.fieldId), op: 'eq', value: item.value };
     result.where = result.where ? { and: [result.where, filter] } : filter;
+  }
+  if (options.search && options.search.value !== '') {
+    const { fieldIds, value } = options.search;
+    if (typeof value !== 'string' || value.length > 128 || !Array.isArray(fieldIds) || !fieldIds.length || fieldIds.length > 8 || new Set(fieldIds).size !== fieldIds.length) throw new Error('Invalid Grid search.');
+    const search = { or: fieldIds.map(fieldId => ({ field: key(fieldId), op: 'contains', value })) };
+    result.where = result.where ? { and: [result.where, search] } : search;
   }
   return result;
 }

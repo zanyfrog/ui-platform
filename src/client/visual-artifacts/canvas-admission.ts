@@ -1,4 +1,12 @@
 
+/** Restrict the experimental Canvas to explicitly provisioned local demos. */
+export function canvasDevelopmentEnabled(dev: boolean, appKey: string, location: Pick<Location, 'hostname' | 'port' | 'search'> | null): boolean {
+  if (!dev || !location || !['localhost', '127.0.0.1'].includes(location.hostname) ||
+      new URLSearchParams(location.search).get('canvasV2') !== '1') return false;
+  return appKey === 'synthetic-north' && ['56449', '56479', '56489', '56499', '56509'].includes(location.port) ||
+    appKey === 'demo' && location.port === '5274';
+}
+
 /** Time-bounded display admission using the existing authorized Page read. */
 export function createCanvasAdmission(check: (signal: AbortSignal) => Promise<boolean>, update: () => void) {
   let controller: AbortController | undefined;

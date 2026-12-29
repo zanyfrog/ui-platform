@@ -43,14 +43,17 @@ export function validateArtifact(artifact: RuntimeArtifact, components: RuntimeA
     if (parsed.diagnostics.some(diagnostic => diagnostic.severity === 'error')) return diagnostics;
     const nodes = new Map(parsed.nodes.filter(n => n.id).map(n => [n.id!, n]));
     const gridNodes = new Set<string>();
-    for (const grid of m.dataGrids ?? []) {
+    for (const grid of [...(m.dataGrids ?? []), ...(m.collectionQueries ?? [])]) {
       const node = nodes.get(grid.node);
-      if (!node || node.attributes['data-uip-component'] !== '@ui-base/ui:uib-data-grid' || gridNodes.has(grid.node)) error('A Data Grid configuration requires one unique managed Data Grid node.', grid.node);
+      const isGrid = (m.dataGrids ?? []).includes(grid);
+      const repeats = (m.repeaters ?? []).filter(repeater => repeater.node === grid.node && repeater.collection === `local.${grid.resultState}.rows`);
+      if (!node || (isGrid ? node.attributes['data-uip-component'] !== '@ui-base/ui:uib-data-grid' : repeats.length !== 1) || gridNodes.has(grid.node)) error('A collection query requires one unique matching Grid or Repeater node.', grid.node);
       gridNodes.add(grid.node);
       const matching = (m.onLoad ?? []).filter(action => action.kind === 'service' && action.reference === 'dataset.read' && action.resultState === grid.resultState && action.input && typeof action.input === 'object' && 'literal' in action.input && (action.input.literal as any)?.datasetId === grid.datasetId);
       if (matching.length !== 1 || !Array.isArray(grid.columns) || grid.columns.some(column => typeof column.fieldId !== 'string' || !column.fieldId || typeof column.label !== 'string' || column.label.length > 200)) error('A Data Grid needs one protected Dataset query and valid field identities.', grid.node);
       if (grid.columns?.some(column => column.sortable !== undefined && typeof column.sortable !== 'boolean') || grid.defaultSort && (!['asc', 'desc'].includes(grid.defaultSort.direction) || !grid.columns.some(column => column.fieldId === grid.defaultSort!.fieldId && column.sortable))) error('A Data Grid default sort must reference a sortable column and direction.', grid.node);
       if (grid.filters && (!Array.isArray(grid.filters) || grid.filters.length > 16 || new Set(grid.filters.map(f => f?.fieldId)).size !== grid.filters.length || grid.filters.some(f => !f || typeof f !== 'object' || !grid.columns.some(c => c.fieldId === f.fieldId) || !['boolean', 'text'].includes(f.type) || typeof f.enabled !== 'boolean' || typeof f.label !== 'string' || f.label.length > 200 || f.defaultValue !== undefined && (typeof f.defaultValue !== (f.type === 'boolean' ? 'boolean' : 'string') || typeof f.defaultValue === 'string' && f.defaultValue.length > 512)))) error('Data Grid filters must use unique configured fields and compatible equality values.', grid.node);
+      if (grid.search && (typeof grid.search.enabled !== 'boolean' || typeof grid.search.placeholder !== 'string' || grid.search.placeholder.length > 200 || !Array.isArray(grid.search.fieldIds) || grid.search.fieldIds.length > 8 || new Set(grid.search.fieldIds).size !== grid.search.fieldIds.length || grid.search.fieldIds.some(id => !grid.columns.some(column => column.fieldId === id)) || grid.search.enabled && !grid.search.fieldIds.length)) error('Data Grid search must use configured fields and a valid placeholder.', grid.node);
     }
     if (m.modes) {
       if (!Object.hasOwn(m.modes.overrides, m.modes.default)) error('Default mode must exist.');
@@ -138,6 +141,13 @@ export function validateArtifact(artifact: RuntimeArtifact, components: RuntimeA
     }
     for (const binding of m.bindings ?? []) {
       const node = requireNode(binding.node); expression(binding.value);
+      if (binding.recordField) {
+        const f = binding.recordField;
+        const repeats = (m.repeaters ?? []).filter(repeater => repeater.node === f.repeaterNode && repeater.collection === `local.${f.resultState}.rows`);
+        const queries = (m.onLoad ?? []).filter(action => action.kind === 'service' && action.reference === 'dataset.read' && action.resultState === f.resultState && action.input && typeof action.input === 'object' && 'literal' in action.input && (action.input.literal as any)?.datasetId === f.datasetId);
+        let parent = node?.parent; while (parent && parent.id !== f.repeaterNode) parent = parent.parent;
+        if (!f.datasetId || !f.fieldId || !parent || repeats.length !== 1 || queries.length !== 1 || typeof binding.value !== 'string' || !binding.value.startsWith(`${repeats[0]!.item}.`) || Object.keys(f).some(key => !['datasetId','fieldId','repeaterNode','resultState'].includes(key))) error('Repeated record field requires its authorized query and enclosing Repeater.', binding.node);
+      }
       if (!/^(text|attribute:[\w:-]+|property:[\w]+|setting:[\w]+|style:--[\w-]+)$/.test(binding.target)) error(`Unsupported binding target: ${binding.target}.`, binding.node);
       const nested = components.find(c => c.metadata.componentId === node?.attributes['data-uip-component']);
       if (nested && (!binding.target.startsWith('property:') || !Object.hasOwn(nested.metadata.public?.properties ?? {}, binding.target.slice(9)))) error('Nested Components expose only declared public properties.', binding.node);
@@ -182,7 +192,19 @@ export function validateArtifact(artifact: RuntimeArtifact, components: RuntimeA
     for (const event of m.events ?? []) {
       if (typeof event.event !== 'string' || !/^[A-Za-z][\w:-]*$/.test(event.event)) error('A valid event name is required.', event.node);
       const node = requireNode(event.node);
-      if (event.actions.some(item => item.kind === 'form-load-record') && (event.event !== 'uib-record-select' || node?.attributes['data-uip-component'] !== '@ui-base/ui:uib-data-grid' || !(m.dataGrids ?? []).some(grid => grid.node === event.node))) error('Load record requires a configured Data Grid record-selection event.', event.node);
+      if (event.actions.some(item => item.kind === 'form-load-record')) {
+        const grid = event.event === 'uib-record-select' && node?.attributes['data-uip-component'] === '@ui-base/ui:uib-data-grid' && (m.dataGrids ?? []).some(item => item.node === event.node);
+        const repeats = (m.repeaters ?? []).filter(repeat => { let parent = node?.parent; while (parent && parent.id !== repeat.node) parent = parent.parent; return Boolean(parent); });
+        const repeat = repeats.length === 1 ? repeats[0] : undefined;
+        const resultState = repeat && typeof repeat.collection === 'string' ? /^local\.([A-Za-z]\w*)\.rows$/.exec(repeat.collection)?.[1] : undefined;
+        const validCard = event.event === 'uib-card-select' && node?.tag === 'uib-card' && repeat && resultState && event.actions.filter(item => item.kind === 'form-load-record').every(item => {
+          if (item.kind !== 'form-load-record') return false;
+          const target = nodes.get(item.target);
+          const form = components.find(component => component.metadata.componentId === target?.attributes['data-uip-component'])?.metadata.form;
+          return Boolean(form && (m.onLoad ?? []).filter(action => action.kind === 'service' && action.reference === 'dataset.read' && action.resultState === resultState && action.input && typeof action.input === 'object' && 'literal' in action.input && (action.input.literal as any)?.datasetId === form.datasetId).length === 1);
+        });
+        if (!grid && !validCard) error('Load record requires a configured Data Grid or a Card in a Repeater using the Form Dataset.', event.node);
+      }
       const nested = components.find(c => c.metadata.componentId === node?.attributes['data-uip-component']);
       if (nested && !nested.metadata.public?.events[event.event]) error(`Undeclared nested public event: ${event.event}.`, event.node);
       event.actions.forEach(action);

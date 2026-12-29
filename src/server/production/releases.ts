@@ -93,26 +93,44 @@ export class ReleasedContracts {
     this.leases.set(context, lease);
     try {
       let result: unknown;
-      if (typeof input.contract === 'string' && input.contract.startsWith('grid-schema:')) {
+      if (typeof input.contract === 'string' && input.contract.startsWith('binding-schema:')) {
+        exact(input.values, []);
+        const node = input.contract.slice('binding-schema:'.length);
+        const bindings = (metadata!.bindings ?? []).filter(binding => binding.node === node && binding.recordField);
+        if (!bindings.length) deny();
+        const first = bindings[0]!.recordField!;
+        if (bindings.some(binding => {
+          const field = binding.recordField!;
+          const repeats = (metadata!.repeaters ?? []).filter(repeater => repeater.node === field.repeaterNode && repeater.collection === `local.${field.resultState}.rows`);
+          const queries = (metadata!.onLoad ?? []).filter(action => action.kind === 'service' && action.reference === 'dataset.read' && action.resultState === field.resultState && action.input && typeof action.input === 'object' && 'literal' in action.input && (action.input.literal as any)?.datasetId === field.datasetId);
+          return field.datasetId !== first.datasetId || !field.fieldId || repeats.length !== 1 || queries.length !== 1 || typeof binding.value !== 'string' || !binding.value.startsWith(`${repeats[0]!.item}.`);
+        })) deny();
+        const fieldIds = [...new Set(bindings.map(binding => binding.recordField!.fieldId))];
+        await lease.assertCurrent(); await check();
+        result = await engine.describeReadableFields({ datasetId: first.datasetId, fieldIds }, trusted);
+        await lease.assertCurrent(); await check();
+      } else if (typeof input.contract === 'string' && input.contract.startsWith('grid-schema:')) {
         exact(input.values, []);
         const node = input.contract.slice('grid-schema:'.length);
-        const grids = (metadata!.dataGrids ?? []).filter(grid => grid.node === node);
+        const grids = [...(metadata!.dataGrids ?? []), ...(metadata!.collectionQueries ?? []).filter(query => (metadata!.repeaters ?? []).filter(repeat => repeat.node === query.node && repeat.collection === `local.${query.resultState}.rows`).length === 1)].filter(grid => grid.node === node);
         if (grids.length !== 1) deny();
         const grid = grids[0]!;
         const queries = (metadata!.onLoad ?? []).filter(action => action.kind === 'service' && action.reference === 'dataset.read' && action.resultState === grid.resultState && action.input && typeof action.input === 'object' && 'literal' in action.input && (action.input.literal as any)?.datasetId === grid.datasetId);
         if (queries.length !== 1 || !grid.columns.length) deny();
         await lease.assertCurrent(); await check();
-        result = await engine.describeReadableFields({ datasetId: grid.datasetId, fieldIds: grid.columns.map(column => column.fieldId), ...((grid.filters ?? []).some(filter => filter.enabled) ? { includeTypes: true } : {}) }, trusted);
+        result = await engine.describeReadableFields({ datasetId: grid.datasetId, fieldIds: grid.columns.map(column => column.fieldId), ...((grid.filters ?? []).some(filter => filter.enabled) || grid.search?.enabled ? { includeTypes: true } : {}) }, trusted);
         await lease.assertCurrent(); await check();
       } else if (typeof input.contract === 'string' && input.contract.startsWith('grid-query:')) {
-        exact(input.values, [], ['fieldId', 'direction', 'filters']);
+        exact(input.values, [], ['fieldId', 'direction', 'filters', 'search']);
         const node = input.contract.slice('grid-query:'.length);
-        const grids = (metadata!.dataGrids ?? []).filter(grid => grid.node === node);
+        const grids = [...(metadata!.dataGrids ?? []), ...(metadata!.collectionQueries ?? []).filter(query => (metadata!.repeaters ?? []).filter(repeat => repeat.node === query.node && repeat.collection === `local.${query.resultState}.rows`).length === 1)].filter(grid => grid.node === node);
         if (grids.length !== 1) deny();
         const grid = grids[0]!;
         const hasSort = input.values.fieldId !== undefined || input.values.direction !== undefined;
         if (hasSort && (!['asc', 'desc'].includes(input.values.direction) || !grid.columns.some(column => column.sortable && column.fieldId === input.values.fieldId))) deny();
         const filters = input.values.filters ?? [];
+        const search = input.values.search;
+        if (search !== undefined && (typeof search !== 'string' || !search.length || search.length > 128 || !grid.search?.enabled || !grid.search.fieldIds.length || grid.search.fieldIds.length > 8 || new Set(grid.search.fieldIds).size !== grid.search.fieldIds.length || grid.search.fieldIds.some(id => !grid.columns.some(column => column.fieldId === id)))) deny();
         if (!Array.isArray(filters) || filters.length > 16 || new Set(filters.map((f: any) => f?.fieldId)).size !== filters.length) deny();
         for (const filter of filters) {
           exact(filter, ['fieldId', 'value']);
@@ -125,11 +143,12 @@ export class ReleasedContracts {
         const query = structuredClone((action.input as { literal: Record<string, unknown> }).literal);
         exact(query, ['datasetId'], ['select', 'where', 'orderBy', 'offset', 'limit', 'mode', 'requireComplete']);
         await lease.assertCurrent(); await check();
-        const ids: string[] = [...new Set<string>([...(hasSort ? [input.values.fieldId as string] : []), ...filters.map((f: any) => f.fieldId as string)])];
-        const schema = ids.length ? await engine.describeReadableFields({ datasetId: grid.datasetId, fieldIds: ids, ...(filters.length ? { includeTypes: true } : {}) }, trusted) : { dataset: { id: grid.datasetId }, fields: [] };
+        const ids: string[] = [...new Set<string>([...(hasSort ? [input.values.fieldId as string] : []), ...filters.map((f: any) => f.fieldId as string), ...(search !== undefined ? grid.search!.fieldIds : [])])];
+        const schema = ids.length ? await engine.describeReadableFields({ datasetId: grid.datasetId, fieldIds: ids, ...(filters.length || search !== undefined ? { includeTypes: true } : {}) }, trusted) : { dataset: { id: grid.datasetId }, fields: [] };
         if (schema.dataset.id !== grid.datasetId || schema.fields.length !== ids.length || ids.some(id => schema.fields.filter(f => f.id === id).length !== 1)) deny();
         for (const filter of filters) { const definition = grid.filters!.find(f => f.fieldId === filter.fieldId)!; const actual = schema.fields.find(f => f.id === filter.fieldId)!; if (definition.type === 'boolean' ? actual.type !== 'boolean' : !['string', 'text'].includes(actual.type ?? '')) deny(); }
-        const sorted = gridQuery(query, schema.fields.map(f => ({ fieldId: f.id, key: f.key })), { ...(hasSort ? { sort: { fieldId: input.values.fieldId, direction: input.values.direction } } : {}), filters });
+        if (search !== undefined && grid.search!.fieldIds.some(id => !['string', 'text'].includes(schema.fields.find(field => field.id === id)?.type ?? ''))) deny();
+        const sorted = gridQuery(query, schema.fields.map(f => ({ fieldId: f.id, key: f.key })), { ...(hasSort ? { sort: { fieldId: input.values.fieldId, direction: input.values.direction } } : {}), filters, ...(search !== undefined ? { search: { fieldIds: grid.search!.fieldIds, value: search } } : {}) });
         await lease.assertCurrent(); await check();
         result = await engine.read(sorted as any, trusted);
         await lease.assertCurrent(); await check();

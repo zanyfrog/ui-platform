@@ -10,6 +10,7 @@ import { traceBuilder } from '../builder-workspace/performance-trace.js';
 import { mountPageEditingLayout } from './page-editing-layout.js';
 import { isPageRootSection, removeNodeAttribute, removeManagedNode, insertNode, isWrapper, moveNode, duplicateSection, parseMetadata, parseSource, readNodeSettings, setNodeSetting, setNodeAttribute, setHeadingLevel, regions, recommendedRegionIds, legacyPackageSettingContracts } from '@ui-platform/visual-artifacts';
 import { chooseNamedValue } from './menu-controls.js';
+import { openRegionDialog } from './region-dialog.js';
 import { mainContentRegion } from './main-content.js';
 import { appearanceTarget, readAppearance, changeAppearance } from './appearance-css.js';
 import { appearanceControls, layoutControls } from './style-controls.js';
@@ -207,17 +208,26 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     files.source = setNodeAttribute(files.source, nodeId, 'aria-label', composition.menus.find(menu => menu.menuId === menuId)!.name);
     find<HTMLTextAreaElement>('[data-source]').value = files[role]; changed();
   }));
-  find('[data-add-region]').addEventListener('click', safe(() => {
-    const shell = selectedKind === 'page' ? workspace.shells.find(shell => shell.metadata?.artifactId === workingMetadata().shellId) : undefined;
-    const choices = shell ? regions(shell.files.source).map(region => region.regionId) : [...recommendedRegionIds];
-    const id = prompt('Region ID (stable; custom region- IDs allowed in Shells):\n' + choices.join('\n'), choices[0]); if (!id) return;
-    if (shell && !choices.includes(id)) throw new Error('Choose a Region from the Page Shell.');
-    const name = prompt('Region display name:', id); if (name === null) return;
-    addRegion(id, name);
+  let regionDialogOpen = false;
+  find('[data-add-region]').addEventListener('click', safe(async () => {
+    if (regionDialogOpen || !copy || options.canEdit?.() === false) return;
+    const openingCopy = copy, openingSource = files.source, kind = selectedKind;
+    const shellId = kind === 'page' ? workingMetadata().shellId : undefined;
+    const shell = shellId ? workspace.shells.find(item => item.metadata?.artifactId === shellId) : undefined;
+    const used = new Set(regions(files.source).map(region => region.regionId));
+    const choices = shellId ? shell ? regions(shell.files.source).map(region => ({ id: region.regionId, name: region.displayName, used: used.has(region.regionId) })) : []
+      : recommendedRegionIds.map(id => ({ id, name: id, used: used.has(id) }));
+    regionDialogOpen = true;
+    try { await openRegionDialog(target.ownerDocument, choices, kind !== 'page' || !shellId, (id, name) => {
+      if (disposed || !active || copy !== openingCopy || selectedKind !== kind || files.source !== openingSource || options.canEdit?.() === false) throw new Error('The Page changed or editing access ended. Close this dialog and try again.');
+      addRegion(id, name);
+      status('Region added. Save the Page to keep your changes.');
+    }); } finally { regionDialogOpen = false; }
   }));
   function addRegion(id: string, name: string): void {
     const shell = selectedKind === 'page' ? workspace.shells.find(shell => shell.metadata?.artifactId === workingMetadata().shellId) : undefined;
-    if (selectedKind === 'page' && (!shell || !regions(shell.files.source).some(region => region.regionId === id))) throw new Error('Choose a Region from the Page Shell.');
+    if (selectedKind === 'page' && workingMetadata().shellId && (!shell || !regions(shell.files.source).some(region => region.regionId === id))) throw new Error('Choose an available Region from the Page Shell.');
+    if (!name.trim()) throw new Error('Enter a Region display name.');
     if (regions(files.source).some(region => region.regionId === id)) throw new Error('Region already exists.');
     const nodeId = `node_${crypto.randomUUID()}`;
     const candidate = files.source + `\n<section class="uip-layout-item" data-uip-node="${nodeId}" data-uip-region="${esc(id)}" data-uip-region-name="${esc(name)}"></section>\n`;
@@ -248,8 +258,10 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     if (!canvasPageMatches(originalCardContextKey, authority, artifactId, admission?.page.id)) return;
     const metadata = parseMetadata(files.metadata).metadata;
     if (!metadata || metadata.artifactId !== artifactId || metadata.kind !== 'page') return;
-    return { key:JSON.stringify([authority, artifactId, copy.lifecycle.generation]), source:files.source,
-      metadata:files.metadata, css:files.css, artifactId, partial:!!metadata.shellId,
+    let canAddRegion = false;
+    try { canAddRegion = options.canEdit?.() !== false && regions(files.source).length === 0; } catch { /* Invalid source must be repaired before structured editing. */ }
+    return { key:JSON.stringify([authority, artifactId, copy.lifecycle.generation, canAddRegion]), source:files.source,
+      metadata:files.metadata, css:files.css, artifactId, partial:!!metadata.shellId, canAddRegion,
       forms: workspace.components.filter(bundle => bundle.metadata?.kind === 'component' && bundle.metadata.form && !bundle.diagnostics.some(issue => issue.severity === 'error')).map(bundle => ({ metadata: bundle.metadata!, source: bundle.files.source })),
       components: workspace.packages.filter(pkg => !pkg.activationIssues?.length).map(pkg => ({
         id:pkg.id, name:pkg.name ?? pkg.tagName, tagName:pkg.tagName,
@@ -300,6 +312,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     if (!node.children.length && !component) template.innerHTML = files.source.slice(node.openEnd,node.closeStart);
     const text = (template.content.textContent ?? '').replace(/\s+/g,' ').trim();
     const name = node.attributes['data-uip-region-name'] ??
+      (node.tag === 'div' && node.attributes['aria-label'] === 'Repeater' ? 'Repeater' : undefined) ??
       workspace.components.find(item => item.metadata?.componentId === component)?.metadata?.displayName ??
       (component ? friendlyName(workspace.packages.find(item => item.id === component)?.name ?? node.tag) : undefined) ??
       (/^h[1-6]$/.test(node.tag) ? 'Heading ' + node.tag[1] : node.tag === 'section' ? 'Section' : node.tag);
@@ -364,6 +377,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
           selected:()=>selection.nodeId,
           identify:()=>target.querySelector('[data-inspected-item]')?.getAttribute('title') || 'Selected element',
           select:selectStructureNode,
+          addRegion: () => find<HTMLButtonElement>('[data-add-region]').click(),
           drop: (kind,value,targetId,position) => {
             try {
               if (!authoringSnapshot() || options.canEdit?.() === false || selectedKind !== 'page') throw new Error('This Page is not available for editing.');
@@ -388,10 +402,11 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
                 if (!parent?.id || parent.manual || (parentRef ? !slots?.includes('default') : !['section','div','main','aside','article','header','footer','nav','li'].includes(parent.tag))) throw new Error('Choose a Page-owned container with an available default slot.');
                 const [type,...parts] = value.split(':'), ref = parts.join(':');
                 const pkg = workspace.packages.find(item => item.id === ref);
-                const tag = type === 'html' ? ref : type === 'package' ? pkg?.tagName : type === 'component' ? 'uip-component' : undefined;
+                const tag = type === 'template' && ref === 'repeater' ? 'div' : type === 'html' ? ref : type === 'package' ? pkg?.tagName : type === 'component' ? 'uip-component' : undefined;
                 if (!tag) throw new Error('This component is not available.');
                 const ids = [`node_${crypto.randomUUID()}`,`node_${crypto.randomUUID()}`]; selectedId = ids[1];
-                candidate = insertNode(files.source,tag,type === 'html' ? undefined : ref,parent.id,()=>ids.shift()!,parentRef ? '' : undefined);
+                candidate = insertNode(files.source,tag,type === 'html' || type === 'template' ? undefined : ref,parent.id,()=>ids.shift()!,parentRef ? '' : undefined);
+                if (type === 'template' && ref === 'repeater') candidate = setNodeAttribute(candidate,selectedId,'aria-label','Repeater');
                 if (ref === '@ui-base/ui:uib-heading') { const inserted = parseSource(candidate).nodes.find(item => item.id === selectedId); if (inserted) candidate = candidate.slice(0,inserted.openEnd)+'Heading'+candidate.slice(inserted.closeStart); }
                 if (position !== 'inside') candidate = placeManagedNode(candidate,selectedId,targetId,position,componentSlots);
               }
@@ -509,7 +524,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     const select = find<HTMLSelectElement>('[data-artifacts]');
     select.innerHTML = '<option value="">Select an artifact</option>' + [['Pages', workspace.pages], ['Shells', workspace.shells ?? []], ['Platform Components', workspace.components]].map(([label, items]) => `<optgroup label="${label}">${(items as ArtifactBundle[]).map(b => `<option value="${label === 'Pages' ? 'page' : label === 'Shells' ? 'shell' : 'component'}:${esc(b.locator)}">${esc(b.metadata?.displayName ?? b.locator)}${b.diagnostics.some(d => d.severity === 'error') ? ' (needs repair)' : ''}</option>`).join('')}</optgroup>`).join('');
     if (selected) select.value = `${selectedKind}:${selected.locator}`;
-    find<HTMLSelectElement>('[data-insert]').innerHTML = '<optgroup label="HTML">' + ['section', 'header', 'nav', 'footer', 'div', 'article', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'a', 'button', 'img', 'ul', 'li', 'span', 'uip-slot'].map(tag => `<option value="html:${tag}">${/^h[1-6]$/.test(tag) ? headingLabels[Number(tag[1]) - 1] : tag}</option>`).join('') + '</optgroup><optgroup label="Package Components">' + workspace.packages.filter(p => !p.activationIssues?.length).map(p => `<option value="package:${esc(p.id)}">${esc(p.name ?? p.tagName)}</option>`).join('') + '</optgroup><optgroup label="Platform Components">' + workspace.components.filter(b => b.metadata && !b.diagnostics.some(d => d.severity === 'error')).map(b => `<option value="component:${esc(b.metadata!.componentId)}">${esc(b.metadata!.displayName)}</option>`).join('') + '</optgroup>';
+    find<HTMLSelectElement>('[data-insert]').innerHTML = '<optgroup label="Data presentation"><option value="template:repeater">Repeater</option></optgroup><optgroup label="HTML">' + ['section', 'header', 'nav', 'footer', 'div', 'article', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'a', 'button', 'img', 'ul', 'li', 'span', 'uip-slot'].map(tag => `<option value="html:${tag}">${/^h[1-6]$/.test(tag) ? headingLabels[Number(tag[1]) - 1] : tag}</option>`).join('') + '</optgroup><optgroup label="Package Components">' + workspace.packages.filter(p => !p.activationIssues?.length).map(p => `<option value="package:${esc(p.id)}">${esc(p.name ?? p.tagName)}</option>`).join('') + '</optgroup><optgroup label="Platform Components">' + workspace.components.filter(b => b.metadata && !b.diagnostics.some(d => d.severity === 'error')).map(b => `<option value="component:${esc(b.metadata!.componentId)}">${esc(b.metadata!.displayName)}</option>`).join('') + '</optgroup>';
     for (const option of Array.from(insert.querySelectorAll<HTMLOptionElement>('optgroup[label=\"Package Components\"] option'))) {
       const item = workspace.packages.find(pkg => `package:${pkg.id}` === option.value);
       if (item?.category) option.dataset.category = item.category;
@@ -544,7 +559,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
       const text = (item: typeof n) => { const template = document.createElement('template'); template.innerHTML = files.source.slice(item.openEnd, item.closeStart); return template.content.textContent ?? ''; };
       const summary = (n.attributes.heading || n.attributes.alt || (heading ? text(heading) : text(n))).replace(/\s+/g, ' ').trim().slice(0, 60);
       const componentId = n.attributes['data-uip-component'];
-      const name = n.attributes['data-uip-region-name'] || workspace.components.find(item => item.metadata?.componentId === componentId)?.metadata?.displayName ||
+      const name = n.attributes['data-uip-region-name'] || (n.tag === 'div' && n.attributes['aria-label'] === 'Repeater' ? 'Repeater' : '') || workspace.components.find(item => item.metadata?.componentId === componentId)?.metadata?.displayName ||
         workspace.packages.find(item => item.id === componentId)?.name || n.tag;
       return '\u00a0\u00a0'.repeat(depth) + name + (summary ? ` — ${summary}` : '') + (!n.id || n.manual ? ' (manual)' : '');
     };
@@ -961,7 +976,7 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     compositionAuthoring(inspector, {
       metadata: workingMetadata(), node: selection.nodeId, change: changeMetadata, slots,
       dataGrid: definitionId === '@ui-base/ui:uib-data-grid',
-      ...(enclosingRepeater && resultState ? { repeatScope: { item: enclosingRepeater.item, resultState } } : {}),
+      ...(enclosingRepeater && resultState ? { repeatScope: { item: enclosingRepeater.item, resultState, repeaterNode: enclosingRepeater.node } } : {}),
       draft: actionDrafts.get(selection.nodeId) ?? (() => { const draft = {}; actionDrafts.set(selection.nodeId, draft); return draft; })(), refresh: () => { if (active && !disposed) renderInspector(); },
       bindingTargets: component ? Object.keys(contracts).map(key => `property:${key}`) : pkg?.definition ? Object.keys(contracts).filter(key => contracts[key] && pkg.definition!.builder.settings[key].binding?.kind !== 'event').map(key => `setting:${key}`) : pkg ? [...new Set([...(pkg.attributes ?? []), ...Object.keys(contracts)])].map(key => `attribute:${key}`) : ['text', 'attribute:href', 'attribute:aria-label', 'property:disabled'],
       fieldBindingTargets: component ? Object.keys(contracts).filter(key => contracts[key]?.type === 'string').map(key => `property:${key}`) : pkg?.definition ? Object.keys(contracts).filter(key => contracts[key]?.type === 'string' && pkg.definition!.builder.settings[key].binding?.kind !== 'event').map(key => `setting:${key}`) : pkg ? [] : ['text', 'attribute:aria-label'],
@@ -1094,13 +1109,14 @@ export async function mountVisualEditor(target: HTMLElement, appKey: string, opt
     const [kind, ...rest] = choice.value.split(':'); const reference = rest.join(':');
     if (!reference) throw new Error('Choose an item to insert.');
     const pkg = workspace.packages.find(p => p.id === reference);
-    const tag = kind === 'html' ? reference : kind === 'package' ? pkg!.tagName : 'uip-component';
+    const tag = kind === 'template' && reference === 'repeater' ? 'div' : kind === 'html' ? reference : kind === 'package' ? pkg!.tagName : 'uip-component';
     const ids = [`node_${crypto.randomUUID()}`, `node_${crypto.randomUUID()}`], childId = ids[1];
     const parentReference = parent?.attributes['data-uip-component'];
     const parentSlots = workspace.components.find(item => item.metadata?.componentId === parentReference)?.metadata?.public?.slots ?? workspace.packages.find(item => item.id === parentReference)?.definition?.runtime.slots.map(slot => slot.name);
     if (parentReference && !parentSlots?.length) throw new Error('This Component has no declared public insertion slots.');
     const slot = parentReference ? parentSlots![0] : undefined;
-    files.source = insertNode(files.source, tag, kind === 'html' ? undefined : reference, selection.nodeId || undefined, () => ids.shift()!, workspace.packages.some(item => item.id === parentReference) && slot === 'default' ? '' : slot);
+    files.source = insertNode(files.source, tag, kind === 'html' || kind === 'template' ? undefined : reference, selection.nodeId || undefined, () => ids.shift()!, workspace.packages.some(item => item.id === parentReference) && slot === 'default' ? '' : slot);
+    if (kind === 'template' && reference === 'repeater') files.source = setNodeAttribute(files.source, childId, 'aria-label', 'Repeater');
     if (reference === '@ui-base/ui:uib-heading' && tag === 'uib-heading') {
       const inserted = parseSource(files.source).nodes.find(item => item.id === childId);
       if (inserted) files.source = files.source.slice(0,inserted.openEnd) + 'Heading' + files.source.slice(inserted.closeStart);

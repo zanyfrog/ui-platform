@@ -32,9 +32,11 @@ async function run() {
   check(JSON.stringify((writes[0] as { records: unknown[] }).records) === JSON.stringify([{ id: 'person-one', firstName: 'Augusta' }]), 'update submits only permitted changed fields and identity');
   check(events.includes('submitStarted') && events.includes('recordUpdated'), 'success state emits declared public events');
   await Promise.resolve(); check(instance.state.submitted && !instance.state.dirty && !instance.state.submitting, 'success updates local state');
+  const writesAfterSave = writes.length; submit(); await Promise.resolve();
+  check(writes.length === writesAfterSave && instance.state.submitNotice === 'No changes to save.' && !instance.state.savedRecord, 'unchanged edit reports no changes without issuing a write');
   fail = true; change('firstName', 'Rejected');
   const rejected = new Promise<void>(resolve => instance.host.addEventListener('submitFailed', () => resolve(), { once: true })); submit(); await wait(rejected, instance); await Promise.resolve();
-  check(Boolean(instance.state.submitError) && !instance.state.submitting, 'backend failure produces state and public failure event');
+  check(Boolean(instance.state.submitError) && !instance.state.submitting && !instance.state.savedRecord && !instance.state.submitNotice && !instance.root.querySelector('[data-uip-node="saved-result"]')?.textContent, 'backend failure clears previous success and produces failure feedback');
   const before = writes.length; change('firstName', ''); submit(); await Promise.resolve();
   check(writes.length === before && Object.keys(instance.state.validation as object).length > 0, 'required validation prevents adapter invocation');
   instance.destroy();
@@ -58,8 +60,14 @@ async function run() {
     document.body.append(hidden.host);
     const edit = (key: string, value: string) => { const element = hidden.root.querySelector<HTMLElement & { value: string }>(`[data-uip-node="control_${key}"]`)!; element.value = value; element.dispatchEvent(new Event('input', { bubbles: true, composed: true })); };
     edit('firstName', 'Retained first'); edit('lastName', 'Retained last'); edit('email', 'hidden@example.test');
+    const stableEmail = hidden.root.querySelector<HTMLElement>('[data-uip-node="control_email"]')!;
+    const stableEmailInput = stableEmail.shadowRoot?.querySelector('input');
+    const oldEmailParent = stableEmail.parentElement;
+    check(!!stableEmailInput, `${operation}: native email input is available`);
     (hidden.state.values as Record<string, unknown>).internalNotes = 'crafted';
     hidden.state.show = false; hidden.update({ mode: 'public', operation, initialRecord });
+    const currentEmail = hidden.root.querySelector<HTMLElement>('[data-uip-node="control_email"]');
+    check(currentEmail === stableEmail && stableEmail.shadowRoot?.querySelector('input') === stableEmailInput && stableEmailInput?.isConnected, `${operation}: structural changes retain the unaffected native input (${JSON.stringify({ sameHost: currentEmail === stableEmail, sameParent: stableEmail.parentElement === oldEmailParent, sameInput: stableEmail.shadowRoot?.querySelector('input') === stableEmailInput, connected: stableEmailInput?.isConnected, previous: stableEmail.outerHTML, current: currentEmail?.outerHTML })})`);
     check(!hidden.root.querySelector('[data-uip-node="control_firstName"]') && !hidden.root.querySelector('[data-uip-node="row_lastName"]'), `${operation}: direct and ancestor conditions remove controls`);
     check(hidden.root.querySelector<HTMLElement>('[data-uip-node="control_email"]')!.hidden, `${operation}: mode hides the retained email`);
     const completed = new Promise<void>(resolve => hidden.host.addEventListener('submitSucceeded', () => resolve(), { once: true }));
@@ -70,6 +78,10 @@ async function run() {
     check(record.status === 'computed' && !Object.hasOwn(record, 'internalNotes'), `${operation}: hidden calculated value submits while host-denied value is excluded`);
     hidden.state.show = true; hidden.update({ mode: 'admin', operation, initialRecord });
     check(hidden.root.querySelector('[data-uip-node="control_firstName"]')!.getAttribute('value') === 'Retained first', `${operation}: revealing the field preserves its value`);
+    if (operation === 'create') {
+      hidden.root.querySelector<HTMLElement>('[data-uip-form-reset]')!.click();
+      check(hidden.state.submitted === false && payloads.length === 1, 'create: reset allows a new attempt without another write');
+    }
     (hidden.state.values as Record<string, unknown>).firstName = ''; hidden.state.show = false; hidden.update({ mode: 'public', operation, initialRecord });
     const invalid = new Promise<void>(resolve => hidden.host.addEventListener('submitFailed', () => resolve(), { once: true }));
     hidden.root.querySelector('[data-uip-node="form"]')!.dispatchEvent(new CustomEvent('uib-forms-form-submit', { detail: { valid: true }, bubbles: true, composed: true }));
@@ -77,6 +89,23 @@ async function run() {
     check(payloads.length === 1 && Object.hasOwn(hidden.state.validation as object, 'field_person-firstName'), `${operation}: hidden required field still blocks invalid submission`);
     hidden.destroy();
   }
+
+  // A structural update that affects a different field must keep the native
+  // editor, focus, and selection of the field being edited.
+  const stableMetadata = { schemaVersion: 1, artifactId: 'art_form_native_stability', componentId: 'cmp_platform_form_native_stability', kind: 'component', name: 'native-stability', displayName: 'Native stability test' } as typeof metadata;
+  const stableFiles = generateForm(stableMetadata, schema);
+  stableMetadata.state = { ...stableMetadata.state, show: true };
+  stableMetadata.conditions = [{ node: 'row_lastName', when: 'local.show' }];
+  const stable = mountVisualArtifact({ metadata: stableMetadata, source: stableFiles.source, css: stableFiles.css }, { components: [], packages: [], inputs: { operation: 'create' }, services });
+  document.body.append(stable.host);
+  const stableField = stable.root.querySelector<HTMLElement>('[data-uip-node="control_firstName"]')!;
+  const nativeInput = stableField.shadowRoot!.querySelector<HTMLInputElement>('input')!;
+  nativeInput.value = 'Stable input'; nativeInput.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  nativeInput.focus(); nativeInput.setSelectionRange(2, 6);
+  stable.state.show = false; stable.update({ operation: 'create' });
+  check(!stable.root.querySelector('[data-uip-node="row_lastName"]') && stable.root.querySelector('[data-uip-node="control_firstName"]') === stableField && stableField.shadowRoot!.querySelector('input') === nativeInput && nativeInput.isConnected, 'expression update retains the unaffected native input');
+  check(stable.root.activeElement === stableField && stableField.shadowRoot!.activeElement === nativeInput && nativeInput.selectionStart === 2 && nativeInput.selectionEnd === 6 && nativeInput.value === 'Stable input', 'expression update retains input focus, selection, and value');
+  stable.destroy();
 
   const page: RuntimeArtifact = { metadata: { schemaVersion: 1, artifactId: 'art_mode_binding_test', kind: 'page', name: 'mode-test', displayName: 'Mode test', route: '/test', state: { mode: 'public' }, bindings: [{ node: 'person', target: 'property:mode', value: 'local.mode' }], events: [{ node: 'switch', event: 'click', actions: [{ kind: 'set', state: 'mode', value: { literal: 'admin' } }] }] }, source: '<div class="uip-layout-item" data-uip-node="root"><button data-uip-node="switch">Switch mode</button><uip-component data-uip-node="person" data-uip-component="cmp_platform_person_form_reference"></uip-component></div>', css: '' };
   const parent = mountVisualArtifact(page, { components: [artifact], packages: [], services }); document.body.append(parent.host);

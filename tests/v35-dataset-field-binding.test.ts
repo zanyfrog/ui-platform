@@ -6,6 +6,19 @@ import { evaluate } from '../packages/visual-artifacts/src/expression.js';
 import { readFileSync } from 'node:fs';
 import '@ui-base/forms/display-field';
 
+it('automatically discovers applied Datasets for query configuration', async () => {
+  vi.stubGlobal('Option', function (text: string, value: string) { const option = document.createElement('option'); option.textContent = text; option.value = value; return option; });
+  const metadata: any = { kind:'page', displayName:'Demo', state:{ contacts:null } };
+  const parent = document.createElement('div'); document.body.append(parent);
+  const error = vi.fn();
+  compositionAuthoring(parent, { metadata, change: edit => edit(metadata), error, datasets: async () => [{ appliedSchema: { dataset: { id:'authorized', key:'contacts', name:'Contacts' }, fields:[{ id:'id', key:'id', type:'id' }, { id:'name', key:'name', type:'string' }] } }] });
+  await vi.waitFor(() => expect(parent.querySelector<HTMLSelectElement>('[aria-label="Query Dataset"]')!.value).toBe('authorized'));
+  expect([...parent.querySelector<HTMLSelectElement>('[aria-label="Order by field"]')!.options].map(item => item.value)).toContain('name');
+  [...parent.querySelectorAll('button')].find(button => button.textContent === 'Save protected query')!.click();
+  await vi.waitFor(() => expect(metadata.onLoad?.[0]?.input.literal.datasetId).toBe('authorized'));
+  expect(error).not.toHaveBeenCalled(); parent.remove();
+});
+
 it('accepts a normal query state name and rejects duplicate declarations', async () => {
   vi.stubGlobal('Option', function (text: string, value: string) { const option = document.createElement('option'); option.textContent = text; option.value = value; return option; });
   const metadata: any = { kind: 'page', displayName: 'Demo', state: {} };

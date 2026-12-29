@@ -10,7 +10,7 @@ export interface PublicInterface {
   slots: string[];
 }
 export type Expression = import('@ui-platform/dataset-operations/expression').PresentationExpression;
-export interface Binding { node: string; target: string; value: Expression }
+export interface Binding { node: string; target: string; value: Expression; recordField?: { datasetId: string; fieldId: string; repeaterNode: string; resultState: string } }
 export type Action =
   | { kind: 'form-submit' | 'form-reset'; target: string }
   | { kind: 'form-load-record'; target: string }
@@ -26,6 +26,14 @@ export interface LayoutRule {
   gridTemplateColumns?: string; gridColumn?: string; gap?: string; alignItems?: string; justifyContent?: string;
   flexDirection?: 'row' | 'column'; flex?: string;
 }
+/** Shared protected query presentation configuration for Grids and Repeaters. */
+export interface CollectionQuery {
+  node: string; datasetId: string; resultState: string;
+  columns: Array<{ fieldId: string; label: string; sortable?: boolean }>;
+  defaultSort?: { fieldId: string; direction: 'asc' | 'desc' };
+  filters?: Array<{ fieldId: string; label: string; type: 'boolean' | 'text'; enabled: boolean; defaultValue?: string | boolean }>;
+  search?: { enabled: boolean; fieldIds: string[]; placeholder: string };
+}
 export interface ArtifactMetadata {
   schemaVersion: 1; artifactId: string; kind: 'page' | 'component' | 'shell'; name: string; displayName: string; description?: string;
   shellId?: string;
@@ -38,7 +46,8 @@ export interface ArtifactMetadata {
   bindings?: Binding[];
   conditions?: Array<{ node: string; when: Expression }>;
   repeaters?: Array<{ node: string; collection: Expression; item: string; index?: string }>;
-  dataGrids?: Array<{ node: string; datasetId: string; resultState: string; columns: Array<{ fieldId: string; label: string; sortable?: boolean }>; defaultSort?: { fieldId: string; direction: 'asc' | 'desc' }; filters?: Array<{ fieldId: string; label: string; type: 'boolean' | 'text'; enabled: boolean; defaultValue?: string | boolean }> }>;
+  dataGrids?: CollectionQuery[];
+  collectionQueries?: CollectionQuery[];
   events?: Array<{ node: string; event: string; actions: Action[] }>;
   onLoad?: Action[];
   layout?: Record<string, { base?: LayoutRule; tablet?: LayoutRule; mobile?: LayoutRule }>;
@@ -46,6 +55,9 @@ export interface ArtifactMetadata {
   capabilities?: Array<'visual' | 'form'>;
   modes?: { default: string; overrides: Record<string, Record<string, NodeOverride>> };
   form?: FormDefinition;
+}
+export function collectionQueries(metadata: ArtifactMetadata): CollectionQuery[] {
+  return [...(metadata.dataGrids ?? []), ...(metadata.collectionQueries ?? [])];
 }
 export interface NodeOverride { visible?: boolean; editable?: boolean; required?: boolean; label?: string; help?: string; default?: unknown }
 export interface FormField extends NodeOverride { lookup?: import('./form-lookup.js').FormLookup; id: string; node: string; key: string; datasetFieldId: string; type: ValueType; datasetRequired?: boolean; operations?: Array<'create' | 'edit'>; calculation?: { expression: import('@ui-platform/dataset-operations/expression').DeclarativeExpression; persist: boolean }; codec?: 'date' | 'json' }

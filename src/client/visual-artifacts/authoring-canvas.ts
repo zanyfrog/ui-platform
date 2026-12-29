@@ -13,6 +13,7 @@ export interface AuthoringSnapshot {
   readonly metadata: string;
   readonly artifactId: string;
   readonly partial: boolean;
+  readonly canAddRegion?: boolean;
   readonly components?: ReadonlyArray<PackageComponent>;
   readonly forms?: ReadonlyArray<{ metadata: ArtifactMetadata; source: string }>;
 }
@@ -68,8 +69,9 @@ export function projectAuthoringPage(document: Document, snapshot: AuthoringSnap
   source.innerHTML = snapshot.source;
   const result = inert.createElement('div');
   const dynamic = new Set([
-    ...(metadata.bindings ?? []), ...(metadata.conditions ?? []), ...(metadata.repeaters ?? []),
+    ...(metadata.bindings ?? []), ...(metadata.conditions ?? []),
   ].map(record => record.node));
+  const repeatTemplates = new Set((metadata.repeaters ?? []).map(record => record.node));
   const css: string[] = [];
   const references = new Map<string, string>();
   let nodes = 0;
@@ -131,7 +133,14 @@ export function projectAuthoringPage(document: Document, snapshot: AuthoringSnap
     if (omittedTags.has(tag)) return;
     if (element.namespaceURI !== 'http://www.w3.org/1999/xhtml') return placeholder('Content unavailable');
     const dynamicNode = element.getAttribute('data-uip-node');
-    if (dynamicNode && dynamic.has(dynamicNode)) return placeholder('Dynamic content unavailable in this view');
+    if (dynamicNode && dynamic.has(dynamicNode)) {
+      let ancestor = element.parentElement;
+      while (ancestor && !repeatTemplates.has(ancestor.getAttribute('data-uip-node') ?? '')) ancestor = ancestor.parentElement;
+      const bindings = (metadata.bindings ?? []).filter(binding => binding.node === dynamicNode);
+      const safeTemplate = ancestor && !metadata.conditions?.some(condition => condition.node === dynamicNode) && bindings.length > 0 && bindings.every(binding => binding.target === 'text' || binding.target.startsWith('setting:'));
+      // A template is projected once using static settings; no binding or query is executed in the Canvas.
+      if (!safeTemplate) return placeholder('Dynamic content unavailable in this view');
+    }
     if (tag === 'uip-component' || element.hasAttribute('data-uip-component') || tag.includes('-')) {
       const id = element.getAttribute('data-uip-component');
       const component = snapshot.components?.find(item => item.id === id);
@@ -202,6 +211,21 @@ export function projectAuthoringPage(document: Document, snapshot: AuthoringSnap
             output.append(projected);
           }
         }
+      } else if (tag === 'uib-card' && component.tagName === 'uib-card') {
+        // Card packages may be admitted under an application-owned permanent
+        // component ID. Project an inert template and its selectable children;
+        // do not execute the Card or evaluate record data in the Canvas.
+        output.className = 'canvas-card-template';
+        output.setAttribute('aria-label', 'Card template');
+        const heading = (metadata.bindings ?? []).find(binding => binding.node === element.getAttribute('data-uip-node') && binding.target === 'setting:heading' && typeof binding.value === 'string' && /^[A-Za-z]\w*\.[A-Za-z]\w*$/.test(binding.value));
+        if (heading) {
+          const key = (heading.value as string).split('.')[1].replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/^./, character => character.toUpperCase());
+          const label = inert.createElement('strong'); label.textContent = `{${key.slice(0, 100)}}`; output.append(label);
+        }
+        for (const child of element.childNodes) {
+          const projected = project(child, depth + 1);
+          if (projected) output.append(projected);
+        }
       } else {
         output.className = 'placeholder';
         const keys = Object.keys(component.definition?.builder.settings ?? component.presentation?.settings ?? {});
@@ -238,6 +262,15 @@ export function projectAuthoringPage(document: Document, snapshot: AuthoringSnap
       const projected = project(child, depth + 1);
       if (projected) output.append(projected);
     }
+    const repeatedText = node && (metadata.bindings ?? []).find(binding => binding.node === node && binding.target === 'text' && typeof binding.value === 'string' && /^[A-Za-z]\w*\.[A-Za-z]\w*$/.test(binding.value));
+    if (repeatedText && !output.textContent?.trim()) {
+      const key = (repeatedText.value as string).split('.')[1].replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/^./, character => character.toUpperCase());
+      output.textContent = `{${key.slice(0, 100)}}`;
+    }
+    if (element.hasAttribute('data-uip-region') && !output.textContent?.trim() && !output.children.length) {
+      const name = element.getAttribute('data-uip-region-name') || element.getAttribute('data-uip-region') || 'Region';
+      const empty = inert.createElement('span'); empty.className = 'empty-region-label'; empty.textContent = `${name.slice(0, 200)} — empty Region`; output.append(empty);
+    }
     return output;
   }
   for (const input of source.content.childNodes) {
@@ -250,7 +283,7 @@ export function projectAuthoringPage(document: Document, snapshot: AuthoringSnap
   const surfaceStyles = `*{box-sizing:border-box}.canvas-surface{font:1rem/1.5 system-ui,sans-serif;margin:0;padding:1rem;color:#17263c;background:#fff;overflow-wrap:anywhere}
     .region{padding:.6rem .8rem;margin:0 0 .6rem;border:1px solid #d6e0ed;border-radius:.3rem}
     section[data-canvas-node]:empty,div[data-canvas-node]:empty,main[data-canvas-node]:empty,article[data-canvas-node]:empty,aside[data-canvas-node]:empty,header[data-canvas-node]:empty,footer[data-canvas-node]:empty,nav[data-canvas-node]:empty{min-height:2.5rem;border:1px dashed #9aacc0;border-radius:.3rem}
-    .placeholder{display:inline-block;padding:.15rem .35rem;background:#edf2f7;border-radius:.2rem}`;
+    .placeholder{display:inline-block;padding:.15rem .35rem;background:#edf2f7;border-radius:.2rem}.canvas-card-template{display:block;padding:1rem;border:1px solid #d6e0ed;border-radius:.5rem;background:#fff}.empty-region-label{display:block;min-height:2.5rem;color:#50647b;font-size:.875rem}`;
   const nonce = crypto.randomUUID().replaceAll('-', '');
   const token = crypto.randomUUID();
   const bridge = `(() => { const token = ${JSON.stringify(token)}; let scheduled = false;
@@ -290,6 +323,7 @@ export interface CanvasSelectionPort {
   selected(): string;
   identify(): string;
   select(nodeId: string): void;
+  addRegion?(): void;
   drop?(kind: 'catalog' | 'node', value: string, target: string, position: 'before' | 'after' | 'inside'): void;
 }
 
@@ -361,7 +395,11 @@ export function createAuthoringCanvas(document: Document, read: () => AuthoringS
   viewport.tabIndex = 0;
   const stage = document.createElement('div');
   stage.className = 'authoring-canvas-stage';
-  viewport.append(stage);
+  const empty = document.createElement('div'); empty.className = 'authoring-canvas-empty'; empty.hidden = true;
+  const emptyNote = document.createElement('p'); emptyNote.textContent = 'This Page has no Page-owned Region yet.';
+  const addRegion = document.createElement('button'); addRegion.type = 'button'; addRegion.textContent = '+ Add Region';
+  addRegion.addEventListener('click', () => selection.addRegion?.()); empty.append(emptyNote, addRegion);
+  viewport.append(empty, stage);
   host.append(toolbar,viewport);
 
   type Box = CanvasBox;
@@ -371,7 +409,7 @@ export function createAuthoringCanvas(document: Document, read: () => AuthoringS
     ticket++; requested = undefined;
     projection?.cleanup(); projection = undefined;
     stage.replaceChildren(); selectedLabel.value = ''; note.textContent = '';
-    stage.removeAttribute('style'); host.hidden = true;
+    stage.removeAttribute('style'); empty.hidden = true; host.hidden = true;
   }
   function highlight() {
     const current = projection; if (!current) return;
@@ -399,11 +437,13 @@ export function createAuthoringCanvas(document: Document, read: () => AuthoringS
   function refresh() {
     const snapshot = read();
     if (!snapshot) { invalidate(); return; }
+    empty.hidden = !snapshot.canAddRegion || !selection.addRegion;
     if (requested === snapshot.key && (!projection || selection.resolve(projection.stamp,'') === '')) { highlight(); return; }
     if (projection && projection.patchStyles(snapshot)) return;
     const scroll = projection ? [viewport.scrollLeft,viewport.scrollTop] : undefined;
     invalidate();
     host.hidden = false;
+    empty.hidden = !snapshot.canAddRegion || !selection.addRegion;
     requested = snapshot.key;
     const currentTicket = ++ticket;
     note.textContent = snapshot.partial ? 'Page-owned content · Shell excluded' : 'Read-only working copy';

@@ -1,0 +1,78 @@
+// @vitest-environment happy-dom
+import { expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import '@ui-base/ui/card';
+import '@ui-base/forms/textbox';
+import '@ui-base/forms/form';
+import '@ui-base/forms/select';
+import { mountVisualArtifact } from '../packages/visual-artifacts/src/runtime.js';
+import { compositionAuthoring } from '../src/client/visual-artifacts/authoring-controls.js';
+
+it('authors the existing load-record action for a Card in a Repeater', async () => {
+  vi.stubGlobal('Option', function (text: string, value: string) { const option = document.createElement('option'); option.textContent = text; option.value = value; return option; });
+  const metadata: any = { kind: 'page' };
+  const root = document.createElement('div'), error = vi.fn();
+  compositionAuthoring(root, { metadata, node: 'card', events: ['uib-card-select'], repeatScope: { item: 'record', resultState: 'people', repeaterNode: 'repeat' }, formTargets: [{ id: 'target', label: 'Form' }], datasets: async () => [], change: edit => edit(metadata), error });
+  const kind = root.querySelector<HTMLSelectElement>('[aria-label="Action kind"]')!;
+  kind.value = 'form-load-record'; kind.dispatchEvent(new Event('change'));
+  [...root.querySelectorAll('button')].find(button => button.textContent === 'Add event action')!.click();
+  await Promise.resolve();
+  expect(metadata.events).toEqual([{ node: 'card', event: 'uib-card-select', actions: [{ kind: 'form-load-record', target: 'target' }] }]);
+  expect(error).not.toHaveBeenCalled();
+});
+
+it('confirms Card selection only after the Form accepts the protected record and refuses dirty switches', async () => {
+  const definition = JSON.parse(readFileSync('node_modules/@ui-base/ui/ui.component.json', 'utf8')).components.find((item: any) => item.tagName === 'uib-card');
+  const form: any = { metadata: { schemaVersion: 1, artifactId: 'art_form', componentId: 'cmp_platform_form', kind: 'component', name: 'form', displayName: 'Form', capabilities: ['visual','form'], modes: { default: 'public', overrides: { public: {} } }, public: { properties: { operation: { type: 'string', default: 'edit' }, recordSelectorLabel: { type: 'string', default: 'firstName' } }, events: {}, slots: [] }, form: { node: 'form', datasetId: 'dataset-1', primaryKey: 'id', fields: [{ id: 'name', node: 'name', key: 'firstName', datasetFieldId: 'field-1', type: 'string', visible: true, editable: true }], submit: { service: 'dataset.write', readService: 'dataset.read' } }, state: {} }, source: '<section data-uip-node="content"><uib-forms-form data-uip-node="form"><uib-forms-textbox data-uip-node="name"></uib-forms-textbox></uib-forms-form><p data-uip-node="submit-error"></p></section>', css: '' };
+  const rows = [{ id: 'one', firstName: 'Avery' }, { id: 'two', firstName: 'Jordan' }];
+  form.metadata.public.events.submitSucceeded = { payload: { result: { type: 'object' } } };
+  // Force the shared Form renderer through its expression-dependent path.
+  form.metadata.conditions = [{ node: 'submit-error', when: 'public.operation' }];
+  const page: any = { source: `<div data-uip-node="repeat"><uib-card data-uip-node="card" data-uip-component="${definition.identity.componentId}" data-uip-settings='{"interactionMode":"selectable","heading":"Contact"}'><span data-uip-node="label"></span></uib-card></div><uip-component data-uip-node="target" data-uip-component="cmp_platform_form"></uip-component>`, css: '', metadata: { schemaVersion: 1, artifactId: 'art_page', kind: 'page', name: 'page', displayName: 'Page', route: '/page', state: { people: null }, repeaters: [{ node: 'repeat', collection: 'local.people.rows', item: 'record' }], bindings: [{ node: 'label', target: 'text', value: 'record.firstName' }], onLoad: [{ kind: 'service', reference: 'dataset.read', resultState: 'people', input: { literal: { datasetId: 'dataset-1' } } }], events: [{ node: 'card', event: 'uib-card-select', actions: [{ kind: 'form-load-record', target: 'target' }] }, { node: 'target', event: 'submitSucceeded', actions: [{ kind: 'service', reference: 'dataset.read', resultState: 'people', input: { literal: { datasetId: 'dataset-1' } } }] }] } };
+  const read = vi.fn(async (query: any) => query.where ? rows.filter(row => row.id === query.where.value) : rows);
+  const write = vi.fn(async (request: any) => { const entry = rows.find(row => row.id === request.records[0].id); if (entry) Object.assign(entry, request.records[0]); return { success: true, committed: true }; });
+  const instance = mountVisualArtifact(page, { components: [form], packages: [{ id: definition.identity.componentId, tagName: definition.tagName, definition }], services: { 'dataset.read': read, 'dataset.write': write }, onError: () => {} });
+  document.body.append(instance.host);
+  await vi.waitFor(() => expect(instance.root.querySelectorAll('uib-card')).toHaveLength(2));
+  const card = (index: number) => instance.root.querySelectorAll<HTMLElement>('uib-card')[index]!;
+  card(0).shadowRoot!.querySelector<HTMLElement>('[part="base"]')!.click();
+  await vi.waitFor(() => expect(card(0).hasAttribute('selected')).toBe(true));
+  const child = instance.root.querySelector<HTMLElement>('[data-uip-node="target"]')!;
+  const input = child.shadowRoot!.querySelector('uib-forms-textbox')!.shadowRoot!.querySelector('input')!;
+  expect(input.value).toBe('Avery');
+  input.focus(); input.value = 'Unsaved Avery'; input.setSelectionRange(2, 5); input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  card(1).shadowRoot!.querySelector<HTMLElement>('[part="base"]')!.click();
+  await vi.waitFor(() => expect(child.shadowRoot!.textContent).toMatch(/unsaved|save|reset/i));
+  expect(card(0).hasAttribute('selected')).toBe(true);
+  expect(card(1).hasAttribute('selected')).toBe(false);
+  expect(child.shadowRoot!.querySelector('uib-forms-textbox')!.shadowRoot!.querySelector('input')).toBe(input);
+  expect(input.value).toBe('Unsaved Avery');
+  expect([input.selectionStart, input.selectionEnd]).toEqual([2, 5]);
+  expect(read.mock.calls.filter(([query]) => query.where?.value === 'two')).toHaveLength(0);
+  const reset = child.shadowRoot!.querySelector<HTMLElement>('[data-uip-form-reset]')!;
+  expect(reset).not.toBeNull(); reset.click();
+  await vi.waitFor(() => expect(child.shadowRoot!.querySelector('uib-forms-textbox')!.shadowRoot!.querySelector('input')!.value).toBe('Avery'));
+  card(1).shadowRoot!.querySelector<HTMLElement>('[part="base"]')!.click();
+  await vi.waitFor(() => expect(card(1).hasAttribute('selected')).toBe(true));
+  expect(card(0).hasAttribute('selected')).toBe(false);
+  expect(child.shadowRoot!.querySelector('uib-forms-textbox')!.shadowRoot!.querySelector('input')!.value).toBe('Jordan');
+  const selector = child.shadowRoot!.querySelector<any>('uib-forms-select')!;
+  selector.value = 'one'; selector.dispatchEvent(new CustomEvent('uib-forms-select-change', { bubbles: true, composed: true }));
+  await vi.waitFor(() => expect(card(0).hasAttribute('selected')).toBe(true));
+  expect(card(1).hasAttribute('selected')).toBe(false);
+  const edited = child.shadowRoot!.querySelector('uib-forms-textbox')!.shadowRoot!.querySelector('input')!;
+  const editedControl = child.shadowRoot!.querySelector('uib-forms-textbox')!;
+  const currentSelector = child.shadowRoot!.querySelector('uib-forms-select');
+  edited.value = 'Avery Updated'; edited.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  child.shadowRoot!.querySelector('uib-forms-form')!.dispatchEvent(new CustomEvent('uib-forms-form-submit', { bubbles: true, composed: true, detail: { valid: true } }));
+  await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(card(0).textContent).toContain('Avery Updated'));
+  expect(card(0).hasAttribute('selected')).toBe(true);
+  expect(child.shadowRoot!.querySelector('uib-forms-textbox')).toBe(editedControl);
+  expect(editedControl.shadowRoot!.querySelector('input')).toBe(edited);
+  expect(child.shadowRoot!.querySelector('uib-forms-select')).toBe(currentSelector);
+  instance.destroy();
+  const foreign = structuredClone(page);
+  foreign.metadata.onLoad[0].input.literal.datasetId = 'another-dataset';
+  expect(() => mountVisualArtifact(foreign, { components: [form], packages: [{ id: definition.identity.componentId, tagName: definition.tagName, definition }], services: { 'dataset.read': read } })).toThrow(/Form Dataset/);
+});

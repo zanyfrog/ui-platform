@@ -62,3 +62,15 @@ it('binds each Page canvas to its original authorized context and Page identity'
   expect(canvasPageMatches(undefined, undefined, 'page-1', 'page-1')).toBe(false);
   expect(canvasPageMatches('session-a', 'session-a', undefined, undefined)).toBe(false);
 });
+import { canvasDevelopmentEnabled } from '../src/client/visual-artifacts/canvas-admission.js';
+
+it('admits only the specified local development application and port pairs', () => {
+  const location = { hostname: 'localhost', port: '5274', search: '?canvasV2=1' };
+  expect(canvasDevelopmentEnabled(true, 'demo', location)).toBe(true);
+  expect(canvasDevelopmentEnabled(true, 'other', location)).toBe(false);
+  expect(canvasDevelopmentEnabled(true, 'demo', { ...location, port: '56509' })).toBe(false);
+  expect(canvasDevelopmentEnabled(true, 'demo', { ...location, hostname: 'example.com' })).toBe(false);
+  expect(canvasDevelopmentEnabled(false, 'demo', location)).toBe(false);
+  expect(canvasDevelopmentEnabled(true, 'demo', { ...location, search: '' })).toBe(false);
+  expect(canvasDevelopmentEnabled(true, 'synthetic-north', { ...location, port: '56509' })).toBe(true);
+});
